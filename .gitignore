@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+snip_config.json
+.venv/
+build/
+dist/
+*.spec
