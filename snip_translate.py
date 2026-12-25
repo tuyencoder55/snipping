@@ -1,5 +1,6 @@
 import base64
 from collections import OrderedDict
+import csv
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -270,10 +271,12 @@ def _build_prompts(mode: str, target_lang: str, context: str, glossary: str) -> 
     if mode == "ocr":
         system_prompt = (
             "Bạn là chuyên gia OCR trích xuất văn bản chính xác từ hình ảnh. "
-            "Đọc toàn bộ chữ, số, ký tự trong ảnh (tiếng Việt, Trung, Anh...), giữ nguyên xuống dòng tự nhiên. "
-            'Chỉ trả về JSON hợp lệ dạng: {"original": "...", "translation": ""}. Không thêm giải thích hay markdown.'
+            "Nhiệm vụ:\n"
+            "1. `original`: Đọc toàn bộ chữ, số, ký tự trong ảnh (tiếng Việt, Trung, Anh...), giữ nguyên xuống dòng tự nhiên.\n"
+            "2. `table`: Nếu ảnh có cấu trúc dạng bảng/cột-hàng (Excel, hóa đơn, danh sách nhiều cột...), hãy trích xuất thành mảng 2 chiều các hàng và cột dạng [[\"ô 1\", \"ô 2\"], ...]; nếu chỉ là đoạn văn thường thì để mảng rỗng [].\n"
+            'Chỉ trả về JSON hợp lệ dạng: {"original": "...", "translation": "", "table": []}. Không thêm giải thích hay markdown.'
         )
-        user_prompt = 'Đọc chính xác toàn bộ chữ trong ảnh. Trả về JSON {"original": "...", "translation": ""}.'
+        user_prompt = 'Đọc chính xác toàn bộ chữ trong ảnh (kèm `table` nếu ảnh dạng bảng cột-hàng). Trả về JSON {"original": "...", "translation": "", "table": []}.'
         return system_prompt, user_prompt
 
     sys_parts = [
@@ -281,7 +284,9 @@ def _build_prompts(mode: str, target_lang: str, context: str, glossary: str) -> 
         "Nhiệm vụ:",
         "1. `original`: Đọc chính xác toàn bộ chữ có trong hình ảnh, giữ nguyên xuống dòng tự nhiên.",
         f"2. `translation`: Dịch sát nghĩa, tự nhiên toàn bộ nội dung sang {target_lang} (giữ nguyên mã sản phẩm, số liệu, đơn vị, tên riêng kỹ thuật). Nếu nội dung đã là {target_lang} thì giữ nguyên hoặc làm rõ gọn.",
-        'Chỉ trả về đúng JSON hợp lệ dạng: {"original": "...", "translation": "..."}. Không thêm giải thích hay markdown.',
+        '3. `pinyin`: Nếu `original` có chứa chữ tiếng Trung (Hán tự), hãy phiên âm Pinyin có dấu thanh điệu đầy đủ tương ứng từng dòng; nếu không có chữ tiếng Trung thì để chuỗi rỗng "".',
+        f"4. `table`: Nếu ảnh có cấu trúc dạng bảng/cột-hàng (Excel, bảng giá, đơn hàng, danh sách nhiều cột...), hãy trả về mảng 2 chiều [[\"ô 1\", \"ô 2\"], ...] đã dịch từng ô sang {target_lang} (giữ nguyên số liệu/mã hàng); nếu không phải dạng bảng thì để mảng rỗng [].",
+        'Chỉ trả về đúng JSON hợp lệ dạng: {"original": "...", "pinyin": "...", "translation": "...", "table": []}. Không thêm giải thích hay markdown.',
     ]
     if context.strip():
         sys_parts.append(f"Ngữ cảnh chuyên ngành: {context.strip()}.")
@@ -289,8 +294,70 @@ def _build_prompts(mode: str, target_lang: str, context: str, glossary: str) -> 
         sys_parts.append(f"Bảng thuật ngữ bắt buộc tuân theo:\n{glossary.strip()}")
 
     system_prompt = "\n".join(sys_parts)
-    user_prompt = f'Đọc chữ trong ảnh và dịch sang {target_lang}. Trả về JSON {{"original": "...", "translation": "..."}}.'
+    user_prompt = f'Đọc chữ trong ảnh và dịch sang {target_lang} (kèm Pinyin nếu có chữ tiếng Trung, và `table` nếu ảnh dạng bảng cột-hàng). Trả về JSON {{"original": "...", "pinyin": "...", "translation": "...", "table": []}}.'
     return system_prompt, user_prompt
+
+
+def _normalize_table(raw_table: Any) -> List[List[str]]:
+    if not isinstance(raw_table, list):
+        return []
+    rows: List[List[str]] = []
+    for row in raw_table:
+        if isinstance(row, list):
+            cleaned = [str(cell).strip() if cell is not None else "" for cell in row]
+            if any(cleaned):
+                rows.append(cleaned)
+    return rows
+
+
+def _format_tsv_for_excel(
+    original: str,
+    translation: str,
+    pinyin: str,
+    table: Optional[List[List[str]]],
+    mode: str,
+) -> str:
+    """Tạo chuỗi TSV (ngăn cột bằng Tab, xuống dòng bằng CRLF) để dán thẳng thành hàng/cột vào Excel hoặc Google Sheets."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter="\t", lineterminator="\r\n")
+
+    norm_table = _normalize_table(table)
+    if norm_table and (any(len(r) >= 2 for r in norm_table) or len(norm_table) >= 2):
+        for r in norm_table:
+            writer.writerow(r)
+        return buf.getvalue().rstrip("\r\n")
+
+    if mode == "translate":
+        orig_lines = [l.strip() for l in (original or "").splitlines() if l.strip()]
+        trans_lines = [l.strip() for l in (translation or "").splitlines() if l.strip()]
+        has_han = bool(re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", original or ""))
+        pinyin_lines = [l.strip() for l in (pinyin or "").splitlines() if l.strip()] if has_han else []
+        n = max(len(orig_lines), len(trans_lines), len(pinyin_lines))
+        for i in range(n):
+            o = orig_lines[i] if i < len(orig_lines) else ""
+            t = trans_lines[i] if i < len(trans_lines) else ""
+            if pinyin_lines:
+                p = pinyin_lines[i] if i < len(pinyin_lines) else ""
+                writer.writerow([o, p, t])
+            else:
+                writer.writerow([o, t])
+        return buf.getvalue().rstrip("\r\n")
+
+    # Chế độ OCR không có bảng từ AI: tự tách cột nếu có Tab / dấu | / nhiều khoảng trắng
+    for line in (original or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if "\t" in s:
+            cols = [c.strip() for c in s.split("\t")]
+        elif "|" in s:
+            cols = [c.strip() for c in s.strip("|").split("|")]
+        elif re.search(r"\s{2,}", s):
+            cols = [c.strip() for c in re.split(r"\s{2,}", s) if c.strip()]
+        else:
+            cols = [s]
+        writer.writerow(cols)
+    return buf.getvalue().rstrip("\r\n")
 
 
 def _call_groq_vision(
@@ -536,7 +603,9 @@ def run_ai_vision(
                     parsed = json.loads(_strip_json_fences(resp.text))
                     return {
                         "original": str(parsed.get("original", "")).strip(),
+                        "pinyin": str(parsed.get("pinyin", "")).strip(),
                         "translation": str(parsed.get("translation", "")).strip(),
+                        "table": _normalize_table(parsed.get("table")),
                         "model_used": curr_model,
                         "fallback_used": False,
                     }
@@ -556,7 +625,9 @@ def run_ai_vision(
             parsed = json.loads(_strip_json_fences(text))
             return {
                 "original": str(parsed.get("original", "")).strip(),
+                "pinyin": str(parsed.get("pinyin", "")).strip(),
                 "translation": str(parsed.get("translation", "")).strip(),
+                "table": _normalize_table(parsed.get("table")),
                 "model_used": used_model,
                 "fallback_used": provider == "auto" and bool(gemini_key),
             }
@@ -1414,6 +1485,8 @@ class ResultPopup(tk.Toplevel):
 
         self.trans_text = None
         self.copy_trans_btn = None
+        self.copy_excel_btn = None
+        self._last_excel_tsv = ""
 
         if mode == "translate":
             tr_card = tk.Frame(
@@ -1442,6 +1515,15 @@ class ResultPopup(tk.Toplevel):
             )
             self.copy_trans_btn.pack(side=tk.RIGHT)
             self._bind_hover(self.copy_trans_btn, "#10b981", "#059669", "#ffffff", "#ffffff")
+
+            self.copy_excel_btn = tk.Button(
+                tr_head, text="📊 Copy Excel", bg="#ecfdf5", fg="#047857",
+                activebackground="#d1fae5", activeforeground="#065f46",
+                bd=0, padx=9, pady=3, font=("Segoe UI", 8, "bold"),
+                cursor="hand2", command=self._copy_excel, state=tk.DISABLED,
+            )
+            self.copy_excel_btn.pack(side=tk.RIGHT, padx=(0, 6))
+            self._bind_hover(self.copy_excel_btn, "#ecfdf5", "#d1fae5", "#047857", "#065f46")
 
             tk.Frame(tr_inner, bg="#f1f5f9", height=1).pack(fill=tk.X, padx=10)
 
@@ -1497,6 +1579,16 @@ class ResultPopup(tk.Toplevel):
         self.copy_orig_btn.pack(side=tk.RIGHT)
         self._bind_hover(self.copy_orig_btn, orig_btn_bg, orig_btn_hover, orig_btn_fg, orig_btn_fg)
 
+        if mode == "ocr":
+            self.copy_excel_btn = tk.Button(
+                or_head, text="📊 Copy Excel", bg="#ecfdf5", fg="#047857",
+                activebackground="#d1fae5", activeforeground="#065f46",
+                bd=0, padx=9, pady=3, font=("Segoe UI", 8, "bold"),
+                cursor="hand2", command=self._copy_excel, state=tk.DISABLED,
+            )
+            self.copy_excel_btn.pack(side=tk.RIGHT, padx=(0, 6))
+            self._bind_hover(self.copy_excel_btn, "#ecfdf5", "#d1fae5", "#047857", "#065f46")
+
         tk.Frame(or_inner, bg="#f1f5f9", height=1).pack(fill=tk.X, padx=10)
 
         self.orig_text = tk.Text(
@@ -1514,6 +1606,7 @@ class ResultPopup(tk.Toplevel):
         for txt_widget in (self.trans_text, self.orig_text):
             if txt_widget is not None:
                 txt_widget.tag_configure("cjk", font=("Microsoft YaHei UI", 12), foreground="#0f172a")
+        self.orig_text.tag_configure("pinyin", font=("Segoe UI", 10), foreground="#2563eb")
 
         self._setup_resize_handles()
         self.bind("<Escape>", lambda e: self._close_popup())
@@ -1636,6 +1729,10 @@ class ResultPopup(tk.Toplevel):
         val = self.orig_text.get("1.0", tk.END).strip()
         self._copy_to_clipboard(val, self.copy_orig_btn, "✅ Đã copy!")
 
+    def _copy_excel(self):
+        if self.copy_excel_btn and self._last_excel_tsv.strip():
+            self._copy_to_clipboard(self._last_excel_tsv, self.copy_excel_btn, "✅ Đã copy Excel!")
+
     @staticmethod
     def _apply_cjk_font(text_widget: tk.Text):
         """Dùng font Microsoft YaHei UI đậm nét cho ký tự Trung/Nhật/Hàn để không bị mảnh mờ."""
@@ -1651,6 +1748,8 @@ class ResultPopup(tk.Toplevel):
         elapsed: float,
         fallback_used: bool,
         from_cache: bool = False,
+        pinyin: str = "",
+        table: Optional[List[List[str]]] = None,
     ):
         if not self.winfo_exists():
             return
@@ -1666,7 +1765,17 @@ class ResultPopup(tk.Toplevel):
                 self.copy_trans_btn.configure(state=tk.NORMAL)
             self.orig_text.insert("1.0", original)
             self._apply_cjk_font(self.orig_text)
+            if (
+                self.mode == "translate"
+                and pinyin
+                and re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", original)
+            ):
+                self.orig_text.insert(tk.END, "\n")
+                self.orig_text.insert(tk.END, pinyin, ("pinyin",))
             self.copy_orig_btn.configure(state=tk.NORMAL)
+            self._last_excel_tsv = _format_tsv_for_excel(original, translation, pinyin, table, self.mode)
+            if self.copy_excel_btn and self._last_excel_tsv.strip():
+                self.copy_excel_btn.configure(state=tk.NORMAL)
             suffix_parts = []
             if fallback_used:
                 suffix_parts.append("Dự phòng")
@@ -2092,6 +2201,8 @@ class SnipTranslateApp:
                 0.0,
                 cached["fallback_used"],
                 from_cache=True,
+                pinyin=cached.get("pinyin", ""),
+                table=cached.get("table"),
             )
             return
 
@@ -2138,6 +2249,8 @@ class SnipTranslateApp:
                         elapsed,
                         res["fallback_used"],
                         from_cache=False,
+                        pinyin=res.get("pinyin", ""),
+                        table=res.get("table"),
                     ),
                 )
             except Exception as e:
