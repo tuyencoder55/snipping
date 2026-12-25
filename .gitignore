@@ -1,6 +1,9 @@
 __pycache__/
 *.pyc
 snip_config.json
+.env
+*.env
+backup_*/
 .venv/
 build/
 dist/
