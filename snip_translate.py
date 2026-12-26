@@ -74,8 +74,11 @@ GMEM_MOVEABLE = 0x0002
 
 HOTKEY_OPTIONS = {
     "Alt + Q": (MOD_ALT | MOD_NOREPEAT, ord("Q")),
+    "Alt + W": (MOD_ALT | MOD_NOREPEAT, ord("W")),
     "F1": (MOD_NOREPEAT, 0x70),
+    "F2": (MOD_NOREPEAT, 0x71),
     "Ctrl + Shift + D": (MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, ord("D")),
+    "Ctrl + Shift + W": (MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, ord("W")),
     "Alt + A": (MOD_ALT | MOD_NOREPEAT, ord("A")),
     "Alt + S": (MOD_ALT | MOD_NOREPEAT, ord("S")),
 }
@@ -88,12 +91,15 @@ def _get_app_dir() -> str:
 
 APP_DIR = _get_app_dir()
 CONFIG_PATH = os.path.join(APP_DIR, "snip_config.json")
+DAILY_USAGE_PATH = os.path.join(APP_DIR, "daily_usage.json")
 KEYRING_SERVICE = "SnipTranslate"
-SECRET_KEYS = ("gemini_api_key", "groq_api_key")
+SECRET_KEYS = ("gemini_api_key", "groq_api_key", "deepseek_api_key")
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_VALUE_NAME = "SnipTranslate"
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\SnipTranslate_SingleInstance_Mutex_v1"
 ERROR_ALREADY_EXISTS = 183
+LANG_CHOICES = ["Tiếng Việt", "Tiếng Trung", "Tiếng Anh", "Tiếng Nhật", "Tiếng Hàn"]
+SOURCE_LANG_CHOICES = ["Tự nhận diện"] + LANG_CHOICES
 
 
 def get_virtual_screen_rect() -> Tuple[int, int, int, int]:
@@ -183,14 +189,67 @@ def set_windows_startup(enabled: bool) -> None:
                 pass
 
 
+def _default_quota_for_model(model_name: str) -> int:
+    m = (model_name or "").strip().lower()
+    if "3.8-flash" in m or "2.5-pro" in m:
+        return 20
+    return 1000
+
+
+def _today_str() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+def load_daily_usage(default_limit: int = 1000) -> Dict[str, Any]:
+    today = _today_str()
+    data: Dict[str, Any] = {
+        "date": today,
+        "count": 0,
+        "limit": max(1, int(default_limit)),
+        "quota_hit": False,
+    }
+    if os.path.exists(DAILY_USAGE_PATH):
+        try:
+            with open(DAILY_USAGE_PATH, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                saved_limit = int(saved.get("limit", default_limit) or default_limit)
+                data["limit"] = max(1, saved_limit)
+                if saved.get("date") == today:
+                    data["count"] = max(0, int(saved.get("count", 0) or 0))
+                    data["quota_hit"] = bool(saved.get("quota_hit", False))
+        except Exception:
+            pass
+    return data
+
+
+def save_daily_usage(usage: Dict[str, Any]) -> None:
+    safe_usage = {
+        "date": str(usage.get("date") or _today_str()),
+        "count": max(0, int(usage.get("count", 0) or 0)),
+        "limit": max(1, int(usage.get("limit", 1000) or 1000)),
+        "quota_hit": bool(usage.get("quota_hit", False)),
+    }
+    try:
+        with open(DAILY_USAGE_PATH, "w", encoding="utf-8") as f:
+            json.dump(safe_usage, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
 def load_config() -> Dict[str, Any]:
     defaults: Dict[str, Any] = {
         "hotkey": "Alt + Q",
+        "text_hotkey": "Alt + W",
         "target_lang": "Tiếng Việt",
         "ai_provider": "auto",
         "gemini_api_key": "",
         "gemini_model": "gemini-3.5-flash-lite",
         "groq_api_key": "",
+        "deepseek_api_key": "",
+        "deepseek_base_url": "https://api.deepseek.com",
+        "deepseek_model": "deepseek-chat",
+        "prefer_deepseek_zh_vi": True,
         "context": "",
         "glossary": "",
         "ai_privacy_confirmed": False,
@@ -268,6 +327,18 @@ def _strip_json_fences(text: str) -> str:
 
 
 def _build_prompts(mode: str, target_lang: str, context: str, glossary: str) -> Tuple[str, str]:
+    if mode == "excel":
+        system_prompt = (
+            "Bạn là chuyên gia trích xuất bảng dữ liệu chính xác tuyệt đối từ hình ảnh sang định dạng Excel.\n"
+            "Nhiệm vụ:\n"
+            "- Phân tích toàn bộ bảng trong ảnh thành ma trận 2 chiều Hàng × Cột: {\"rows\": [[\"ô 1\", \"ô 2\"], ...]}.\n"
+            "- GIỮ NGUYÊN mọi ô trống bằng chuỗi rỗng \"\" để tuyệt đối không bị lệch cột.\n"
+            "- Đảm bảo các hàng có cấu trúc cột thẳng hàng nhất quán; giữ nguyên số liệu, mã hàng, đơn vị, dấu chấm phẩy.\n"
+            'Chỉ trả về JSON hợp lệ dạng: {"rows": [["ô 1", "ô 2"], ...]}. Không thêm giải thích hay markdown.'
+        )
+        user_prompt = 'Trích xuất chính xác bảng trong ảnh thành ma trận 2 chiều hàng × cột, giữ ô trống "". Trả về JSON {"rows": [[...]]}.'
+        return system_prompt, user_prompt
+
     if mode == "ocr":
         system_prompt = (
             "Bạn là chuyên gia OCR trích xuất văn bản chính xác từ hình ảnh. "
@@ -436,6 +507,7 @@ def sanitize_sensitive_text(text: str, extra_secrets: Optional[List[str]] = None
     cleaned = re.sub(r"(?i)(Bearer\s+)[^\s'\"\\]+", r"\1[ĐÃ_ẨN]", cleaned)
     cleaned = re.sub(r"AIza[0-9A-Za-z\-_]{20,}", "[ĐÃ_ẨN]", cleaned)
     cleaned = re.sub(r"gsk_[0-9A-Za-z\-_]{16,}", "[ĐÃ_ẨN]", cleaned)
+    cleaned = re.sub(r"sk-[0-9A-Za-z\-_]{16,}", "[ĐÃ_ẨN]", cleaned)
     return cleaned
 
 
@@ -544,6 +616,248 @@ def format_ai_error(raw_error: str, extra_secrets: Optional[List[str]] = None) -
     return text, "Có lỗi xảy ra — thử lại hoặc kiểm tra Cài đặt"
 
 
+def _normalize_excel_rows(raw_rows: Any) -> List[List[str]]:
+    """Chuẩn hóa ma trận bảng Excel: giữ nguyên ô trống "" và cân bằng số cột giữa các hàng."""
+    if not isinstance(raw_rows, list):
+        return []
+    rows: List[List[str]] = []
+    for row in raw_rows:
+        if isinstance(row, list):
+            cleaned = [str(cell).strip() if cell is not None else "" for cell in row]
+            rows.append(cleaned)
+    if not rows:
+        return []
+    max_cols = max((len(r) for r in rows), default=0)
+    if max_cols == 0:
+        return []
+    return [r + [""] * (max_cols - len(r)) for r in rows]
+
+
+def _is_zh_vi_pair(source_text: str, target_lang: str, source_lang: str = "Tự nhận diện") -> bool:
+    has_han = bool(re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", source_text or ""))
+    return has_han or target_lang == "Tiếng Trung" or source_lang == "Tiếng Trung"
+
+
+def _build_text_translate_prompts(
+    source_text: str,
+    source_lang: str,
+    target_lang: str,
+    context: str,
+    glossary: str,
+) -> Tuple[str, str]:
+    src_desc = "tự động nhận diện ngôn ngữ nguồn" if source_lang == "Tự nhận diện" else f"ngôn ngữ nguồn là {source_lang}"
+    sys_parts = [
+        f"Bạn là chuyên gia biên dịch chính xác, tự nhiên ({src_desc}) sang {target_lang}.",
+        "Nhiệm vụ:",
+        f"1. `translation`: Dịch sát nghĩa, tự nhiên toàn bộ nội dung sang {target_lang} (giữ nguyên xuống dòng, mã sản phẩm, số liệu, đơn vị, tên riêng kỹ thuật).",
+        '2. `pinyin`: Nếu văn bản nguồn HOẶC bản dịch có chữ tiếng Trung (Hán tự), hãy viết phiên âm Pinyin có dấu thanh điệu đầy đủ cho phần tiếng Trung tương ứng từng dòng; nếu không có tiếng Trung thì để chuỗi rỗng "".',
+        'Chỉ trả về đúng JSON hợp lệ dạng: {"translation": "...", "pinyin": "..."}. Không thêm giải thích hay markdown.',
+    ]
+    if context.strip():
+        sys_parts.append(f"Ngữ cảnh chuyên ngành: {context.strip()}.")
+    if glossary.strip():
+        sys_parts.append(f"Bảng thuật ngữ bắt buộc tuân theo:\n{glossary.strip()}")
+    system_prompt = "\n".join(sys_parts)
+    user_prompt = f"Hãy dịch văn bản sau sang {target_lang}:\n\n{source_text}"
+    return system_prompt, user_prompt
+
+
+def _call_deepseek_text(
+    api_key: str,
+    base_url: str,
+    model_name: str,
+    system_prompt: str,
+    user_prompt: str,
+    cancel_event: Optional[threading.Event] = None,
+) -> Tuple[str, str]:
+    if cancel_event and cancel_event.is_set():
+        raise RuntimeError("__CANCELLED__")
+    clean_base = (base_url or "https://api.deepseek.com").strip().rstrip("/")
+    if not clean_base.startswith(("https://", "http://")):
+        clean_base = "https://" + clean_base
+    url = clean_base if clean_base.endswith("/chat/completions") else f"{clean_base}/chat/completions"
+    model = (model_name or "deepseek-chat").strip() or "deepseek-chat"
+    headers = {
+        "Authorization": f"Bearer {api_key.strip()}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model,
+        "temperature": 0.1,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    resp = requests.post(url, headers=headers, json=payload, timeout=25, verify=True)
+    if cancel_event and cancel_event.is_set():
+        raise RuntimeError("__CANCELLED__")
+    if resp.status_code != 200:
+        try:
+            err_msg = resp.json().get("error", {}).get("message", resp.text[:200])
+        except Exception:
+            err_msg = resp.text[:200]
+        raise RuntimeError(f"HTTP {resp.status_code}: {sanitize_sensitive_text(str(err_msg), [api_key])}")
+    content = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "")
+    if not content:
+        raise RuntimeError("DeepSeek trả về nội dung trống.")
+    return str(content).strip(), model
+
+
+def _call_gemini_text(
+    gemini_key: str,
+    primary_model: str,
+    system_prompt: str,
+    user_prompt: str,
+    cancel_event: Optional[threading.Event] = None,
+) -> Tuple[str, str]:
+    client = genai.Client(
+        api_key=gemini_key,
+        http_options=types.HttpOptions(timeout=25_000),
+    )
+    candidates = [primary_model or "gemini-3.5-flash-lite"]
+    for m in ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.8-flash"]:
+        if m not in candidates:
+            candidates.append(m)
+    gen_cfg = types.GenerateContentConfig(
+        system_instruction=system_prompt,
+        response_mime_type="application/json",
+        temperature=0.1,
+    )
+    last_err = None
+    for curr_model in candidates:
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("__CANCELLED__")
+        try:
+            resp = client.models.generate_content(
+                model=curr_model,
+                contents=[user_prompt],
+                config=gen_cfg,
+            )
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("__CANCELLED__")
+            if resp.text:
+                return str(resp.text).strip(), curr_model
+        except Exception as e:
+            if str(e) == "__CANCELLED__":
+                raise
+            last_err = sanitize_sensitive_text(str(e), [gemini_key])
+            continue
+    raise RuntimeError(f"Lỗi Gemini: {last_err}")
+
+
+def _parse_translation_json_or_plain(raw_text: str) -> Tuple[str, str]:
+    cleaned = _strip_json_fences(raw_text)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return (
+                str(parsed.get("translation", "")).strip(),
+                str(parsed.get("pinyin", "")).strip(),
+            )
+    except Exception:
+        pass
+    return cleaned, ""
+
+
+def run_ai_text_translate(
+    source_text: str,
+    cfg: Dict[str, Any],
+    target_lang: str,
+    source_lang: str = "Tự nhận diện",
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
+    """Dịch văn bản với Smart Routing: ưu tiên DeepSeek cho cặp Trung ↔ Việt (nếu có key & đang bật), fallback Gemini."""
+    text_in = (source_text or "").strip()
+    if not text_in:
+        raise ValueError("Vui lòng nhập văn bản cần dịch.")
+
+    gemini_key = (cfg.get("gemini_api_key") or "").strip()
+    deepseek_key = (cfg.get("deepseek_api_key") or "").strip()
+    deepseek_base = (cfg.get("deepseek_base_url") or "https://api.deepseek.com").strip()
+    deepseek_model = (cfg.get("deepseek_model") or "deepseek-chat").strip()
+    prefer_ds = bool(cfg.get("prefer_deepseek_zh_vi", True))
+    primary_model = cfg.get("gemini_model") or "gemini-3.5-flash-lite"
+    context = cfg.get("context") or ""
+    glossary = cfg.get("glossary") or ""
+    secrets = [gemini_key, deepseek_key]
+
+    if not gemini_key and not deepseek_key:
+        raise ValueError("Vui lòng nhập ít nhất 1 API Key (Gemini hoặc DeepSeek) trong Cài đặt.")
+
+    system_prompt, user_prompt = _build_text_translate_prompts(
+        text_in, source_lang, target_lang, context, glossary
+    )
+
+    use_deepseek_first = bool(
+        deepseek_key and (
+            (prefer_ds and _is_zh_vi_pair(text_in, target_lang, source_lang))
+            or not gemini_key
+        )
+    )
+    last_error = None
+
+    if use_deepseek_first:
+        try:
+            raw, used_model = _call_deepseek_text(
+                deepseek_key, deepseek_base, deepseek_model, system_prompt, user_prompt, cancel_event=cancel_event
+            )
+            tr, py = _parse_translation_json_or_plain(raw)
+            return {
+                "original": text_in,
+                "translation": tr,
+                "pinyin": py,
+                "model_used": used_model,
+                "fallback_used": False,
+            }
+        except Exception as e:
+            if str(e) == "__CANCELLED__":
+                raise
+            last_error = sanitize_sensitive_text(str(e), secrets)
+            if not gemini_key:
+                raise RuntimeError(f"Lỗi DeepSeek: {last_error}")
+
+    if gemini_key:
+        try:
+            raw, used_model = _call_gemini_text(
+                gemini_key, primary_model, system_prompt, user_prompt, cancel_event=cancel_event
+            )
+            tr, py = _parse_translation_json_or_plain(raw)
+            return {
+                "original": text_in,
+                "translation": tr,
+                "pinyin": py,
+                "model_used": used_model,
+                "fallback_used": bool(use_deepseek_first),
+            }
+        except Exception as e:
+            if str(e) == "__CANCELLED__":
+                raise
+            safe_e = sanitize_sensitive_text(str(e), secrets)
+            last_error = f"{last_error} | {safe_e}" if last_error else safe_e
+
+    if deepseek_key and not use_deepseek_first:
+        try:
+            raw, used_model = _call_deepseek_text(
+                deepseek_key, deepseek_base, deepseek_model, system_prompt, user_prompt, cancel_event=cancel_event
+            )
+            tr, py = _parse_translation_json_or_plain(raw)
+            return {
+                "original": text_in,
+                "translation": tr,
+                "pinyin": py,
+                "model_used": used_model,
+                "fallback_used": True,
+            }
+        except Exception as e:
+            if str(e) == "__CANCELLED__":
+                raise
+            safe_e = sanitize_sensitive_text(str(e), secrets)
+            last_error = f"{last_error} | {safe_e}" if last_error else safe_e
+
+    raise RuntimeError(f"Lỗi AI: {sanitize_sensitive_text(str(last_error), secrets)}")
+
+
 def run_ai_vision(
     img: Image.Image,
     cfg: Dict[str, Any],
@@ -554,7 +868,11 @@ def run_ai_vision(
     provider = (cfg.get("ai_provider") or "auto").strip().lower()
     gemini_key = (cfg.get("gemini_api_key") or "").strip()
     groq_key = (cfg.get("groq_api_key") or "").strip()
-    secrets = [gemini_key, groq_key]
+    deepseek_key = (cfg.get("deepseek_api_key") or "").strip()
+    deepseek_base = (cfg.get("deepseek_base_url") or "https://api.deepseek.com").strip()
+    deepseek_model = (cfg.get("deepseek_model") or "deepseek-chat").strip()
+    prefer_ds = bool(cfg.get("prefer_deepseek_zh_vi", True))
+    secrets = [gemini_key, groq_key, deepseek_key]
     target_lang = (cfg.get("target_lang") or "Tiếng Việt").strip()
     context = cfg.get("context") or ""
     glossary = cfg.get("glossary") or ""
@@ -569,8 +887,18 @@ def run_ai_vision(
 
     if jpeg_bytes is None:
         jpeg_bytes = _prepare_jpeg_bytes(img)
-    system_prompt, user_prompt = _build_prompts(mode, target_lang, context, glossary)
+
+    # Nếu dịch sang Tiếng Trung và có bật ưu tiên DeepSeek -> OCR ảnh bằng Vision trước, rồi dịch bằng DeepSeek
+    two_step_for_zh_target = (
+        mode == "translate"
+        and target_lang == "Tiếng Trung"
+        and prefer_ds
+        and bool(deepseek_key)
+    )
+    vision_mode = "ocr" if two_step_for_zh_target else mode
+    system_prompt, user_prompt = _build_prompts(vision_mode, target_lang, context, glossary)
     last_error = None
+    vision_result: Optional[Dict[str, Any]] = None
 
     if provider in ("auto", "gemini") and gemini_key:
         client = genai.Client(
@@ -601,7 +929,13 @@ def run_ai_vision(
                     raise RuntimeError("__CANCELLED__")
                 if resp.text:
                     parsed = json.loads(_strip_json_fences(resp.text))
-                    return {
+                    if mode == "excel":
+                        return {
+                            "rows": _normalize_excel_rows(parsed.get("rows") or parsed.get("table")),
+                            "model_used": curr_model,
+                            "fallback_used": False,
+                        }
+                    vision_result = {
                         "original": str(parsed.get("original", "")).strip(),
                         "pinyin": str(parsed.get("pinyin", "")).strip(),
                         "translation": str(parsed.get("translation", "")).strip(),
@@ -609,13 +943,14 @@ def run_ai_vision(
                         "model_used": curr_model,
                         "fallback_used": False,
                     }
+                    break
             except Exception as e:
                 if str(e) == "__CANCELLED__":
                     raise
                 last_error = sanitize_sensitive_text(str(e), secrets)
                 continue
 
-    if provider in ("auto", "groq") and groq_key:
+    if vision_result is None and provider in ("auto", "groq") and groq_key:
         if cancel_event and cancel_event.is_set():
             raise RuntimeError("__CANCELLED__")
         try:
@@ -623,7 +958,13 @@ def run_ai_vision(
                 groq_key, jpeg_bytes, system_prompt, user_prompt, cancel_event=cancel_event
             )
             parsed = json.loads(_strip_json_fences(text))
-            return {
+            if mode == "excel":
+                return {
+                    "rows": _normalize_excel_rows(parsed.get("rows") or parsed.get("table")),
+                    "model_used": used_model,
+                    "fallback_used": provider == "auto" and bool(gemini_key),
+                }
+            vision_result = {
                 "original": str(parsed.get("original", "")).strip(),
                 "pinyin": str(parsed.get("pinyin", "")).strip(),
                 "translation": str(parsed.get("translation", "")).strip(),
@@ -637,7 +978,48 @@ def run_ai_vision(
             safe_e = sanitize_sensitive_text(str(e), secrets)
             last_error = f"{last_error} | {safe_e}" if last_error else safe_e
 
-    raise RuntimeError(f"Lỗi AI: {sanitize_sensitive_text(str(last_error), secrets)}")
+    if vision_result is None:
+        raise RuntimeError(f"Lỗi AI: {sanitize_sensitive_text(str(last_error), secrets)}")
+
+    # Smart Routing sau OCR ảnh: nếu cặp Trung ↔ Việt và có bật ưu tiên DeepSeek -> dịch bằng DeepSeek (fallback Gemini)
+    if mode == "translate" and prefer_ds and deepseek_key and vision_result.get("original"):
+        orig_txt = vision_result["original"]
+        if _is_zh_vi_pair(orig_txt, target_lang):
+            try:
+                ds_sys, ds_usr = _build_text_translate_prompts(
+                    orig_txt, "Tự nhận diện", target_lang, context, glossary
+                )
+                raw_ds, ds_model = _call_deepseek_text(
+                    deepseek_key, deepseek_base, deepseek_model, ds_sys, ds_usr, cancel_event=cancel_event
+                )
+                tr_ds, py_ds = _parse_translation_json_or_plain(raw_ds)
+                if tr_ds:
+                    vision_result["translation"] = tr_ds
+                    if py_ds:
+                        vision_result["pinyin"] = py_ds
+                    vision_result["model_used"] = f"{ds_model} + OCR:{vision_result['model_used']}"
+            except Exception as e:
+                if str(e) == "__CANCELLED__":
+                    raise
+                # Nếu là bước 2 bắt buộc (đích Tiếng Trung) mà DeepSeek lỗi -> fallback sang Gemini dịch text
+                if two_step_for_zh_target and not vision_result.get("translation") and gemini_key:
+                    try:
+                        ds_sys, ds_usr = _build_text_translate_prompts(
+                            orig_txt, "Tự nhận diện", target_lang, context, glossary
+                        )
+                        raw_g, g_model = _call_gemini_text(
+                            gemini_key, primary_model, ds_sys, ds_usr, cancel_event=cancel_event
+                        )
+                        tr_g, py_g = _parse_translation_json_or_plain(raw_g)
+                        vision_result["translation"] = tr_g
+                        if py_g:
+                            vision_result["pinyin"] = py_g
+                        vision_result["model_used"] = g_model
+                        vision_result["fallback_used"] = True
+                    except Exception:
+                        pass
+
+    return vision_result
 
 
 # ---------------- ANNOTATION RENDERING ON PIL IMAGE ----------------
@@ -740,32 +1122,42 @@ def render_redacted_for_ai(base_img: Image.Image, annotations: List[Dict[str, An
     return render_annotations_on_image(base_img, mosaic_only)
 
 
-# ---------------- WIN32 GLOBAL HOTKEY LISTENER ----------------
+# ---------------- WIN32 GLOBAL HOTKEY LISTENER (DUAL HOTKEYS) ----------------
 class GlobalHotkeyThread(threading.Thread):
-    def __init__(self, modifiers: int, vk: int, on_trigger):
+    def __init__(self, hk1: Tuple[int, int], on_trigger_1, hk2: Optional[Tuple[int, int]] = None, on_trigger_2=None):
         super().__init__(daemon=True)
-        self.modifiers = modifiers
-        self.vk = vk
-        self.on_trigger = on_trigger
+        self.hk1 = hk1
+        self.on_trigger_1 = on_trigger_1
+        self.hk2 = hk2
+        self.on_trigger_2 = on_trigger_2
         self.thread_id: Optional[int] = None
         self.registered = False
+        self.registered_2 = False
         self.ready_event = threading.Event()
 
     def run(self):
         self.thread_id = kernel32.GetCurrentThreadId()
-        self.registered = bool(user32.RegisterHotKey(None, 1, self.modifiers, self.vk))
+        self.registered = bool(user32.RegisterHotKey(None, 1, self.hk1[0], self.hk1[1]))
+        if self.hk2 and self.hk2 != self.hk1:
+            self.registered_2 = bool(user32.RegisterHotKey(None, 2, self.hk2[0], self.hk2[1]))
         self.ready_event.set()
-        if not self.registered:
+        if not self.registered and not self.registered_2:
             return
         msg = wintypes.MSG()
         try:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-                if msg.message == WM_HOTKEY and msg.wParam == 1:
-                    self.on_trigger()
+                if msg.message == WM_HOTKEY:
+                    if msg.wParam == 1 and self.on_trigger_1:
+                        self.on_trigger_1()
+                    elif msg.wParam == 2 and self.on_trigger_2:
+                        self.on_trigger_2()
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
-            user32.UnregisterHotKey(None, 1)
+            if self.registered:
+                user32.UnregisterHotKey(None, 1)
+            if self.registered_2:
+                user32.UnregisterHotKey(None, 2)
 
     def stop(self):
         if self.thread_id:
@@ -1303,6 +1695,13 @@ class SnipOverlay(tk.Toplevel):
         ).pack(side=tk.LEFT, padx=2)
 
         tk.Button(
+            row_act, text="📊 Excel", bg="#ecfdf5", fg="#047857",
+            activebackground="#d1fae5", bd=0, padx=9, pady=4,
+            font=("Segoe UI", 9, "bold"), cursor="hand2",
+            command=lambda: self._finish("excel")
+        ).pack(side=tk.LEFT, padx=2)
+
+        tk.Button(
             row_act, text="📌 Ghim", bg="#fef7e0", fg="#b06000",
             activebackground="#feefc3", bd=0, padx=9, pady=4,
             font=("Segoe UI", 9, "bold"), cursor="hand2",
@@ -1357,15 +1756,27 @@ class SnipOverlay(tk.Toplevel):
 
 # ---------------- FLOATING TRANSLATION / OCR POPUP ----------------
 class ResultPopup(tk.Toplevel):
-    def __init__(self, master, anchor_x: int, anchor_y: int, mode: str, on_resnip, on_cancel=None):
+    def __init__(
+        self,
+        master,
+        anchor_x: int,
+        anchor_y: int,
+        mode: str,
+        on_resnip,
+        on_cancel=None,
+        on_retranslate=None,
+        initial_target_lang: str = "Tiếng Việt",
+    ):
         super().__init__(master)
         self.on_resnip = on_resnip
         self.on_cancel = on_cancel
+        self.on_retranslate = on_retranslate
         self.mode = mode
         self.pinned = True
         self._is_loading = True
-        self._min_w = 360
-        self._min_h = 280 if mode == "translate" else 230
+        self._last_original = ""
+        self._min_w = 380
+        self._min_h = 300 if mode == "translate" else 230
         self._resize_edges = ""
         self._rs_x = 0
         self._rs_y = 0
@@ -1379,7 +1790,7 @@ class ResultPopup(tk.Toplevel):
         self.attributes("-topmost", True)
         self.configure(bg="#cbd5e1")
 
-        pop_w, pop_h = (500, 415) if mode == "translate" else (470, 325)
+        pop_w, pop_h = (600, 480) if mode == "translate" else (560, 390)
         vx, vy, vw, vh = get_virtual_screen_rect()
         px = min(max(anchor_x, vx + 12), vx + vw - pop_w - 12)
         py = min(max(anchor_y, vy + 12), vy + vh - pop_h - 12)
@@ -1486,6 +1897,8 @@ class ResultPopup(tk.Toplevel):
         self.trans_text = None
         self.copy_trans_btn = None
         self.copy_excel_btn = None
+        self.retrans_lang_var = tk.StringVar(value=initial_target_lang or "Tiếng Việt")
+        self.retrans_btn = None
         self._last_excel_tsv = ""
 
         if mode == "translate":
@@ -1506,6 +1919,24 @@ class ResultPopup(tk.Toplevel):
                 tr_head, text="BẢN DỊCH", bg="#ffffff", fg="#2563eb",
                 font=("Segoe UI", 8, "bold"),
             ).pack(side=tk.LEFT)
+
+            if self.on_retranslate is not None:
+                ttk.Combobox(
+                    tr_head,
+                    textvariable=self.retrans_lang_var,
+                    values=LANG_CHOICES,
+                    state="readonly",
+                    width=11,
+                ).pack(side=tk.LEFT, padx=(8, 4))
+                self.retrans_btn = tk.Button(
+                    tr_head, text="🔄 Dịch lại", bg="#eff6ff", fg="#2563eb",
+                    activebackground="#dbeafe", activeforeground="#1d4ed8",
+                    bd=0, padx=7, pady=3, font=("Segoe UI", 8, "bold"),
+                    cursor="hand2", command=self._trigger_retranslate, state=tk.DISABLED,
+                )
+                self.retrans_btn.pack(side=tk.LEFT)
+                self._bind_hover(self.retrans_btn, "#eff6ff", "#dbeafe", "#2563eb", "#1d4ed8")
+
             self.copy_trans_btn = tk.Button(
                 tr_head, text="📋 Copy bản dịch", bg="#10b981", fg="#ffffff",
                 activebackground="#059669", activeforeground="#ffffff",
@@ -1733,6 +2164,28 @@ class ResultPopup(tk.Toplevel):
         if self.copy_excel_btn and self._last_excel_tsv.strip():
             self._copy_to_clipboard(self._last_excel_tsv, self.copy_excel_btn, "✅ Đã copy Excel!")
 
+    def _trigger_retranslate(self):
+        if not self.on_retranslate or not self._last_original.strip():
+            return
+        new_lang = self.retrans_lang_var.get()
+        if self.trans_text:
+            self.trans_text.delete("1.0", tk.END)
+            self.trans_text.insert("1.0", f"⏳ Đang dịch lại sang {new_lang}...")
+        self.time_badge.configure(text="Đang dịch...", bg="#1e293b", fg="#93c5fd")
+        self.status_lbl.configure(text=f"Đang dịch lại sang {new_lang}...")
+        self._is_loading = True
+        if self.retrans_btn:
+            self.retrans_btn.configure(state=tk.DISABLED)
+        self.on_retranslate(self, self._last_original, new_lang)
+
+    def set_cancel_handler(self, on_cancel):
+        self.on_cancel = on_cancel
+        if hasattr(self, "cancel_btn") and self.cancel_btn.winfo_exists():
+            if on_cancel is not None:
+                self.cancel_btn.pack(side=tk.RIGHT, padx=(0, 6))
+            else:
+                self.cancel_btn.pack_forget()
+
     @staticmethod
     def _apply_cjk_font(text_widget: tk.Text):
         """Dùng font Microsoft YaHei UI đậm nét cho ký tự Trung/Nhật/Hàn để không bị mảnh mờ."""
@@ -1772,6 +2225,9 @@ class ResultPopup(tk.Toplevel):
             ):
                 self.orig_text.insert(tk.END, "\n")
                 self.orig_text.insert(tk.END, pinyin, ("pinyin",))
+            self._last_original = original
+            if self.retrans_btn and original.strip():
+                self.retrans_btn.configure(state=tk.NORMAL)
             self.copy_orig_btn.configure(state=tk.NORMAL)
             self._last_excel_tsv = _format_tsv_for_excel(original, translation, pinyin, table, self.mode)
             if self.copy_excel_btn and self._last_excel_tsv.strip():
@@ -1812,6 +2268,722 @@ class ResultPopup(tk.Toplevel):
         target_box.insert("1.0", f"❌ {friendly_msg}")
         self.time_badge.configure(text="Lỗi", bg="#7f1d1d", fg="#fecaca")
         self.status_lbl.configure(text=status_hint)
+        if self.retrans_btn and self._last_original.strip():
+            self.retrans_btn.configure(state=tk.NORMAL)
+
+
+# ---------------- EXCEL TABLE PREVIEW & EDITABLE POPUP ----------------
+class ExcelTablePopup(tk.Toplevel):
+    """Popup xem trước & chỉnh sửa trực tiếp từng ô bảng Excel, copy chuẩn TSV dán vào Excel/Google Sheets."""
+
+    def __init__(self, master, anchor_x: int, anchor_y: int, on_resnip, on_cancel=None):
+        super().__init__(master)
+        self.on_resnip = on_resnip
+        self.on_cancel = on_cancel
+        self.pinned = True
+        self._is_loading = True
+        self._cell_entries: List[List[tk.Entry]] = []
+        self._min_w = 460
+        self._min_h = 280
+        self._resize_edges = ""
+        self._rs_x = self._rs_y = self._rs_win_x = self._rs_win_y = self._rs_win_w = self._rs_win_h = 0
+
+        self.title("SnipExcel — Bảng dữ liệu")
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.configure(bg="#cbd5e1")
+
+        pop_w, pop_h = 640, 420
+        vx, vy, vw, vh = get_virtual_screen_rect()
+        px = min(max(anchor_x, vx + 12), vx + vw - pop_w - 12)
+        py = min(max(anchor_y, vy + 12), vy + vh - pop_h - 12)
+        self.geometry(f"{pop_w}x{pop_h}+{px}+{py}")
+
+        container = tk.Frame(self, bg="#f1f5f9", bd=0)
+        container.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
+
+        # Header
+        self.header = tk.Frame(container, bg="#0f172a", height=42)
+        self.header.pack(fill=tk.X)
+        self.header.pack_propagate(False)
+
+        self.title_lbl = tk.Label(
+            self.header, text="📊 SnipExcel", bg="#0f172a", fg="#f8fafc",
+            font=("Segoe UI", 10, "bold"), anchor="w",
+        )
+        self.title_lbl.pack(side=tk.LEFT, padx=(12, 6), fill=tk.Y)
+
+        self.time_badge = tk.Label(
+            self.header, text="Đang trích xuất bảng...", bg="#1e293b", fg="#93c5fd",
+            font=("Segoe UI", 8, "bold"), padx=8, pady=2,
+        )
+        self.time_badge.pack(side=tk.LEFT, pady=10)
+
+        close_btn = tk.Button(
+            self.header, text="✕", bg="#0f172a", fg="#cbd5e1",
+            activebackground="#ef4444", activeforeground="#ffffff",
+            bd=0, font=("Segoe UI", 10, "bold"), cursor="hand2",
+            command=self._close_popup, width=4,
+        )
+        close_btn.pack(side=tk.RIGHT, fill=tk.Y)
+        ResultPopup._bind_hover(close_btn, "#0f172a", "#ef4444", "#cbd5e1", "#ffffff")
+
+        self.pin_btn = tk.Button(
+            self.header, text="📌", bg="#1d4ed8", fg="#ffffff",
+            activebackground="#2563eb", activeforeground="#ffffff",
+            bd=0, font=("Segoe UI", 10), cursor="hand2",
+            command=self._toggle_pin, width=4,
+        )
+        self.pin_btn.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self._drag_x = self._drag_y = 0
+        for w in (self.header, self.title_lbl, self.time_badge):
+            w.bind("<ButtonPress-1>", self._start_move)
+            w.bind("<B1-Motion>", self._do_move)
+
+        # Footer
+        footer_wrap = tk.Frame(container, bg="#ffffff")
+        footer_wrap.pack(side=tk.BOTTOM, fill=tk.X)
+        tk.Frame(footer_wrap, bg="#e2e8f0", height=1).pack(fill=tk.X)
+        footer = tk.Frame(footer_wrap, bg="#ffffff", padx=12, pady=8)
+        footer.pack(fill=tk.X)
+
+        self.resize_grip = tk.Label(
+            footer, text="◢", bg="#ffffff", fg="#94a3b8",
+            font=("Segoe UI", 10), cursor="size_nw_se", padx=2,
+        )
+        self.resize_grip.pack(side=tk.RIGHT, anchor="s", padx=(6, 0))
+        self.resize_grip.bind("<ButtonPress-1>", lambda e: self._start_resize(e, "se"))
+        self.resize_grip.bind("<B1-Motion>", self._do_resize)
+
+        self.copy_excel_btn = tk.Button(
+            footer, text="📊 Copy dạng Excel", bg="#10b981", fg="#ffffff",
+            activebackground="#059669", activeforeground="#ffffff",
+            disabledforeground="#e2e8f0", bd=0, padx=12, pady=5,
+            font=("Segoe UI", 9, "bold"), cursor="hand2",
+            command=self._copy_excel_tsv, state=tk.DISABLED,
+        )
+        self.copy_excel_btn.pack(side=tk.RIGHT)
+        ResultPopup._bind_hover(self.copy_excel_btn, "#10b981", "#059669", "#ffffff", "#ffffff")
+
+        resnip_btn = tk.Button(
+            footer, text="📸 Chụp tiếp", bg="#eff6ff", fg="#2563eb",
+            activebackground="#dbeafe", activeforeground="#1d4ed8",
+            bd=0, padx=10, pady=5, font=("Segoe UI", 9, "bold"),
+            cursor="hand2", command=self._resnip_now,
+        )
+        resnip_btn.pack(side=tk.RIGHT, padx=(0, 6))
+        ResultPopup._bind_hover(resnip_btn, "#eff6ff", "#dbeafe", "#2563eb", "#1d4ed8")
+
+        self.cancel_btn = tk.Button(
+            footer, text="⛔ Huỷ", bg="#fef2f2", fg="#dc2626",
+            activebackground="#fee2e2", activeforeground="#b91c1c",
+            bd=0, padx=10, pady=5, font=("Segoe UI", 9, "bold"),
+            cursor="hand2", command=self._cancel_request,
+        )
+        if self.on_cancel is not None:
+            self.cancel_btn.pack(side=tk.RIGHT, padx=(0, 6))
+        ResultPopup._bind_hover(self.cancel_btn, "#fef2f2", "#fee2e2", "#dc2626", "#b91c1c")
+
+        self.status_lbl = tk.Label(
+            footer, text="Bấm trực tiếp vào từng ô để sửa trước khi Copy Excel",
+            bg="#ffffff", fg="#64748b", font=("Segoe UI", 8), anchor="w",
+        )
+        self.status_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+
+        # Scrollable table container
+        body = tk.Frame(container, bg="#f1f5f9", padx=10, pady=10)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        self.table_card = tk.Frame(
+            body, bg="#ffffff", highlightthickness=1, highlightbackground="#dbeafe"
+        )
+        self.table_card.pack(fill=tk.BOTH, expand=True)
+
+        self.canvas = tk.Canvas(self.table_card, bg="#ffffff", highlightthickness=0, bd=0)
+        self.v_scroll = ttk.Scrollbar(self.table_card, orient=tk.VERTICAL, command=self.canvas.yview)
+        self.h_scroll = ttk.Scrollbar(self.table_card, orient=tk.HORIZONTAL, command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=self.v_scroll.set, xscrollcommand=self.h_scroll.set)
+
+        self.v_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.h_scroll.pack(side=tk.BOTTOM, fill=tk.X)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self.grid_frame = tk.Frame(self.canvas, bg="#ffffff", padx=6, pady=6)
+        self.canvas_win = self.canvas.create_window((0, 0), window=self.grid_frame, anchor="nw")
+        self.grid_frame.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+
+        self.loading_lbl = tk.Label(
+            self.grid_frame,
+            text="⏳ Đang gửi vùng ảnh tới AI Vision để nhận diện hàng & cột...",
+            bg="#ffffff", fg="#475569", font=("Segoe UI", 10), padx=10, pady=14,
+        )
+        self.loading_lbl.pack(anchor="w")
+
+        self._setup_resize_handles()
+        self.bind("<Escape>", lambda e: self._close_popup())
+
+    def _setup_resize_handles(self):
+        handles = [
+            ("e", "sb_h_double_arrow", dict(relx=1.0, rely=0.0, relheight=1.0, width=4, anchor="ne")),
+            ("w", "sb_h_double_arrow", dict(relx=0.0, rely=0.0, relheight=1.0, width=4, anchor="nw")),
+            ("s", "sb_v_double_arrow", dict(relx=0.0, rely=1.0, relwidth=1.0, height=4, anchor="sw")),
+            ("se", "size_nw_se", dict(relx=1.0, rely=1.0, width=10, height=10, anchor="se")),
+            ("sw", "size_ne_sw", dict(relx=0.0, rely=1.0, width=10, height=10, anchor="sw")),
+        ]
+        for edges, cursor_name, place_kw in handles:
+            grip = tk.Frame(self, bg="#cbd5e1", cursor=cursor_name, bd=0, highlightthickness=0)
+            grip.place(**place_kw)
+            grip.bind("<ButtonPress-1>", lambda e, ed=edges: self._start_resize(e, ed))
+            grip.bind("<B1-Motion>", self._do_resize)
+
+    def _start_resize(self, event, edges: str):
+        self._resize_edges = edges
+        self._rs_x, self._rs_y = event.x_root, event.y_root
+        self._rs_win_x, self._rs_win_y = self.winfo_x(), self.winfo_y()
+        self._rs_win_w, self._rs_win_h = self.winfo_width(), self.winfo_height()
+
+    def _do_resize(self, event):
+        if not self._resize_edges:
+            return
+        dx, dy = event.x_root - self._rs_x, event.y_root - self._rs_y
+        new_x, new_y, new_w, new_h = self._rs_win_x, self._rs_win_y, self._rs_win_w, self._rs_win_h
+        if "e" in self._resize_edges:
+            new_w = max(self._min_w, self._rs_win_w + dx)
+        if "s" in self._resize_edges:
+            new_h = max(self._min_h, self._rs_win_h + dy)
+        if "w" in self._resize_edges:
+            pw = self._rs_win_w - dx
+            if pw >= self._min_w:
+                new_w, new_x = pw, self._rs_win_x + dx
+            else:
+                new_w, new_x = self._min_w, self._rs_win_x + (self._rs_win_w - self._min_w)
+        self.geometry(f"{new_w}x{new_h}+{new_x}+{new_y}")
+
+    def _start_move(self, event):
+        self._drag_x, self._drag_y = event.x, event.y
+
+    def _do_move(self, event):
+        self.geometry(f"+{self.winfo_x() + (event.x - self._drag_x)}+{self.winfo_y() + (event.y - self._drag_y)}")
+
+    def _toggle_pin(self):
+        self.pinned = not self.pinned
+        self.attributes("-topmost", self.pinned)
+        self.pin_btn.configure(bg="#1d4ed8" if self.pinned else "#0f172a")
+
+    def _hide_cancel(self):
+        self._is_loading = False
+        if self.cancel_btn.winfo_exists():
+            self.cancel_btn.pack_forget()
+
+    def _cancel_request(self):
+        if not self._is_loading:
+            return
+        if self.on_cancel:
+            self.on_cancel()
+        self._hide_cancel()
+        for w in self.grid_frame.winfo_children():
+            w.destroy()
+        tk.Label(self.grid_frame, text="⏹️ Đã huỷ yêu cầu trích xuất bảng.", bg="#ffffff", fg="#475569", font=("Segoe UI", 10), padx=10, pady=12).pack(anchor="w")
+        self.time_badge.configure(text="Đã huỷ", bg="#334155", fg="#fde68a")
+
+    def _close_popup(self):
+        if self._is_loading and self.on_cancel:
+            self.on_cancel()
+        self.destroy()
+
+    def _resnip_now(self):
+        if self._is_loading and self.on_cancel:
+            self.on_cancel()
+        self.destroy()
+        self.on_resnip()
+
+    @staticmethod
+    def _col_letter(idx: int) -> str:
+        res = ""
+        n = idx + 1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            res = chr(65 + rem) + res
+        return res
+
+    def set_rows(self, rows: List[List[str]], model_used: str, elapsed: float, fallback_used: bool, from_cache: bool = False):
+        if not self.winfo_exists():
+            return
+        self._hide_cancel()
+        for w in self.grid_frame.winfo_children():
+            w.destroy()
+        self._cell_entries = []
+
+        if not rows:
+            tk.Label(
+                self.grid_frame,
+                text="Không nhận diện được bảng dữ liệu trong vùng ảnh vừa khoanh.",
+                bg="#ffffff", fg="#475569", font=("Segoe UI", 10), padx=10, pady=12,
+            ).pack(anchor="w")
+            self.time_badge.configure(text="Trống", bg="#334155", fg="#e2e8f0")
+            return
+
+        num_cols = max(len(r) for r in rows)
+        # Góc trống trên trái
+        tk.Label(
+            self.grid_frame, text="#", bg="#f1f5f9", fg="#64748b",
+            font=("Segoe UI", 8, "bold"), width=4, relief=tk.SOLID, bd=1,
+        ).grid(row=0, column=0, sticky="nsew")
+        for c in range(num_cols):
+            tk.Label(
+                self.grid_frame, text=self._col_letter(c), bg="#eff6ff", fg="#1d4ed8",
+                font=("Segoe UI", 8, "bold"), relief=tk.SOLID, bd=1, pady=3,
+            ).grid(row=0, column=c + 1, sticky="nsew")
+
+        for r_idx, row in enumerate(rows):
+            tk.Label(
+                self.grid_frame, text=str(r_idx + 1), bg="#f8fafc", fg="#64748b",
+                font=("Segoe UI", 8, "bold"), width=4, relief=tk.SOLID, bd=1,
+            ).grid(row=r_idx + 1, column=0, sticky="nsew")
+            entry_row: List[tk.Entry] = []
+            for c_idx in range(num_cols):
+                val = row[c_idx] if c_idx < len(row) else ""
+                col_w = min(32, max(12, len(val) + 3))
+                ent = tk.Entry(
+                    self.grid_frame,
+                    font=("Segoe UI", 10),
+                    fg="#0f172a",
+                    bg="#ffffff" if r_idx % 2 == 0 else "#f8fafc",
+                    relief=tk.SOLID,
+                    bd=1,
+                    width=col_w,
+                )
+                ent.insert(0, val)
+                ent.grid(row=r_idx + 1, column=c_idx + 1, sticky="nsew", ipadx=4, ipady=3)
+                entry_row.append(ent)
+            self._cell_entries.append(entry_row)
+
+        self.copy_excel_btn.configure(state=tk.NORMAL)
+        suffix = " (Dự phòng)" if fallback_used else ""
+        if from_cache:
+            suffix += " (Bộ nhớ tạm)"
+        self.time_badge.configure(
+            text="Cache" if from_cache else f"{elapsed:.2f}s",
+            bg="#1e293b", fg="#86efac",
+        )
+        self.status_lbl.configure(text=f"⚡ {model_used}{suffix}  •  {len(rows)} hàng × {num_cols} cột")
+
+    def set_error(self, err_msg: str, extra_secrets: Optional[List[str]] = None):
+        if not self.winfo_exists():
+            return
+        self._hide_cancel()
+        friendly_msg, status_hint = format_ai_error(err_msg, extra_secrets=extra_secrets)
+        for w in self.grid_frame.winfo_children():
+            w.destroy()
+        tk.Label(
+            self.grid_frame, text=f"❌ {friendly_msg}", bg="#ffffff", fg="#dc2626",
+            font=("Segoe UI", 10), wraplength=540, justify=tk.LEFT, padx=10, pady=12,
+        ).pack(anchor="w")
+        self.time_badge.configure(text="Lỗi", bg="#7f1d1d", fg="#fecaca")
+        self.status_lbl.configure(text=status_hint)
+
+    def _copy_excel_tsv(self):
+        if not self._cell_entries:
+            return
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter="\t", lineterminator="\r\n")
+        for row_entries in self._cell_entries:
+            writer.writerow([e.get().strip() for e in row_entries])
+        tsv = buf.getvalue().rstrip("\r\n")
+        self.clipboard_clear()
+        self.clipboard_append(tsv)
+        self.update()
+        old = self.copy_excel_btn.cget("text")
+        self.copy_excel_btn.configure(text="✅ Đã copy Excel!")
+        self.after(1500, lambda: self.copy_excel_btn.winfo_exists() and self.copy_excel_btn.configure(text=old))
+
+
+# ---------------- QUICK TEXT TRANSLATE POPUP (ALT + W, GOOGLE TRANSLATE STYLE) ----------------
+class TextTranslatePopup(tk.Toplevel):
+    """Popup Nhập & Dịch văn bản nhanh (Always-on-top, kéo di chuyển, Ctrl+Enter dịch, Esc đóng)."""
+
+    def __init__(self, app: "SnipTranslateApp"):
+        super().__init__(app.root)
+        self.app = app
+        self.pinned = True
+        self._cancel_event: Optional[threading.Event] = None
+        self._min_w = 460
+        self._min_h = 340
+        self._resize_edges = ""
+        self._rs_x = self._rs_y = self._rs_win_x = self._rs_win_y = self._rs_win_w = self._rs_win_h = 0
+
+        self.title("SnipTranslate — Nhập & Dịch nhanh")
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.configure(bg="#cbd5e1")
+
+        pop_w, pop_h = 560, 440
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        px = max(20, (sw - pop_w) // 2)
+        py = max(20, (sh - pop_h) // 2 - 40)
+        self.geometry(f"{pop_w}x{pop_h}+{px}+{py}")
+
+        container = tk.Frame(self, bg="#f1f5f9", bd=0)
+        container.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
+
+        # Header
+        self.header = tk.Frame(container, bg="#0f172a", height=42)
+        self.header.pack(fill=tk.X)
+        self.header.pack_propagate(False)
+
+        self.title_lbl = tk.Label(
+            self.header, text="⌨️ Nhập & Dịch nhanh", bg="#0f172a", fg="#f8fafc",
+            font=("Segoe UI", 10, "bold"), anchor="w",
+        )
+        self.title_lbl.pack(side=tk.LEFT, padx=(12, 6), fill=tk.Y)
+
+        self.time_badge = tk.Label(
+            self.header, text="Enter dịch • Shift+Enter xuống dòng", bg="#1e293b", fg="#93c5fd",
+            font=("Segoe UI", 8, "bold"), padx=8, pady=2,
+        )
+        self.time_badge.pack(side=tk.LEFT, pady=10)
+
+        close_btn = tk.Button(
+            self.header, text="✕", bg="#0f172a", fg="#cbd5e1",
+            activebackground="#ef4444", activeforeground="#ffffff",
+            bd=0, font=("Segoe UI", 10, "bold"), cursor="hand2",
+            command=self._close_popup, width=4,
+        )
+        close_btn.pack(side=tk.RIGHT, fill=tk.Y)
+        ResultPopup._bind_hover(close_btn, "#0f172a", "#ef4444", "#cbd5e1", "#ffffff")
+
+        self.pin_btn = tk.Button(
+            self.header, text="📌", bg="#1d4ed8", fg="#ffffff",
+            activebackground="#2563eb", activeforeground="#ffffff",
+            bd=0, font=("Segoe UI", 10), cursor="hand2",
+            command=self._toggle_pin, width=4,
+        )
+        self.pin_btn.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self._drag_x = self._drag_y = 0
+        for w in (self.header, self.title_lbl, self.time_badge):
+            w.bind("<ButtonPress-1>", self._start_move)
+            w.bind("<B1-Motion>", self._do_move)
+
+        # Thanh chọn ngôn ngữ + nút đảo chiều + 3 nút nhanh Trung | Việt | Anh
+        lang_bar = tk.Frame(container, bg="#ffffff", padx=12, pady=8)
+        lang_bar.pack(fill=tk.X)
+        tk.Frame(container, bg="#e2e8f0", height=1).pack(fill=tk.X)
+
+        self.src_lang_var = tk.StringVar(value="Tự nhận diện")
+        ttk.Combobox(
+            lang_bar, textvariable=self.src_lang_var, values=SOURCE_LANG_CHOICES, state="readonly", width=13
+        ).pack(side=tk.LEFT)
+
+        swap_btn = tk.Button(
+            lang_bar, text="⇄", bg="#f1f5f9", fg="#0f172a",
+            activebackground="#e2e8f0", bd=0, padx=8, pady=2,
+            font=("Segoe UI", 10, "bold"), cursor="hand2", command=self._swap_langs,
+        )
+        swap_btn.pack(side=tk.LEFT, padx=6)
+        ResultPopup._bind_hover(swap_btn, "#f1f5f9", "#e2e8f0", "#0f172a", "#0f172a")
+
+        self.tgt_lang_var = tk.StringVar(value=app.cfg.get("target_lang", "Tiếng Việt"))
+        ttk.Combobox(
+            lang_bar, textvariable=self.tgt_lang_var, values=LANG_CHOICES, state="readonly", width=12
+        ).pack(side=tk.LEFT)
+
+        # 3 nút chọn nhanh 1 chạm: Trung | Việt | Anh
+        quick_wrap = tk.Frame(lang_bar, bg="#ffffff")
+        quick_wrap.pack(side=tk.RIGHT)
+        for label, full_lang in (("Trung", "Tiếng Trung"), ("Việt", "Tiếng Việt"), ("Anh", "Tiếng Anh")):
+            qb = tk.Button(
+                quick_wrap, text=label, bg="#eff6ff", fg="#2563eb",
+                activebackground="#dbeafe", activeforeground="#1d4ed8",
+                bd=0, padx=8, pady=3, font=("Segoe UI", 8, "bold"),
+                cursor="hand2", command=lambda fl=full_lang: self._quick_target(fl),
+            )
+            qb.pack(side=tk.LEFT, padx=2)
+            ResultPopup._bind_hover(qb, "#eff6ff", "#dbeafe", "#2563eb", "#1d4ed8")
+
+        # Footer
+        footer_wrap = tk.Frame(container, bg="#ffffff")
+        footer_wrap.pack(side=tk.BOTTOM, fill=tk.X)
+        tk.Frame(footer_wrap, bg="#e2e8f0", height=1).pack(fill=tk.X)
+        footer = tk.Frame(footer_wrap, bg="#ffffff", padx=12, pady=8)
+        footer.pack(fill=tk.X)
+
+        self.resize_grip = tk.Label(
+            footer, text="◢", bg="#ffffff", fg="#94a3b8",
+            font=("Segoe UI", 10), cursor="size_nw_se", padx=2,
+        )
+        self.resize_grip.pack(side=tk.RIGHT, anchor="s", padx=(6, 0))
+        self.resize_grip.bind("<ButtonPress-1>", lambda e: self._start_resize(e, "se"))
+        self.resize_grip.bind("<B1-Motion>", self._do_resize)
+
+        self.translate_btn = tk.Button(
+            footer, text="🌐 Dịch (Enter)", bg="#2563eb", fg="#ffffff",
+            activebackground="#1d4ed8", activeforeground="#ffffff",
+            bd=0, padx=12, pady=5, font=("Segoe UI", 9, "bold"),
+            cursor="hand2", command=self._translate_now,
+        )
+        self.translate_btn.pack(side=tk.RIGHT)
+        ResultPopup._bind_hover(self.translate_btn, "#2563eb", "#1d4ed8", "#ffffff", "#ffffff")
+
+        self.cancel_btn = tk.Button(
+            footer, text="⛔ Huỷ", bg="#fef2f2", fg="#dc2626",
+            activebackground="#fee2e2", activeforeground="#b91c1c",
+            bd=0, padx=10, pady=5, font=("Segoe UI", 9, "bold"),
+            cursor="hand2", command=self._cancel_now,
+        )
+        ResultPopup._bind_hover(self.cancel_btn, "#fef2f2", "#fee2e2", "#dc2626", "#b91c1c")
+
+        self.status_lbl = tk.Label(
+            footer, text="Sẵn sàng  •  Esc để đóng",
+            bg="#ffffff", fg="#64748b", font=("Segoe UI", 8), anchor="w",
+        )
+        self.status_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+
+        # Body: 2 card (Văn bản nguồn & Bản dịch)
+        body = tk.Frame(container, bg="#f1f5f9", padx=12, pady=10)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        # Card 1: Văn bản nguồn
+        src_card = tk.Frame(body, bg="#ffffff", highlightthickness=1, highlightbackground="#e2e8f0")
+        src_card.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        tk.Frame(src_card, bg="#64748b", width=3).pack(side=tk.LEFT, fill=tk.Y)
+        src_inner = tk.Frame(src_card, bg="#ffffff")
+        src_inner.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        src_head = tk.Frame(src_inner, bg="#ffffff", padx=10, pady=6)
+        src_head.pack(fill=tk.X)
+        tk.Label(src_head, text="VĂN BẢN NGUỒN", bg="#ffffff", fg="#64748b", font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
+        clr_btn = tk.Button(
+            src_head, text="Xoá", bg="#f1f5f9", fg="#475569",
+            activebackground="#e2e8f0", bd=0, padx=8, pady=2,
+            font=("Segoe UI", 8), cursor="hand2", command=self._clear_input,
+        )
+        clr_btn.pack(side=tk.RIGHT)
+        tk.Frame(src_inner, bg="#f1f5f9", height=1).pack(fill=tk.X, padx=10)
+
+        self.src_text = tk.Text(
+            src_inner, height=5, wrap=tk.WORD, font=("Segoe UI", 11),
+            bg="#ffffff", fg="#0f172a", relief=tk.FLAT, bd=0,
+            highlightthickness=0, padx=10, pady=6, spacing1=2, spacing2=3, spacing3=2,
+            selectbackground="#bfdbfe", selectforeground="#0f172a",
+        )
+        self.src_text.pack(fill=tk.BOTH, expand=True)
+        self.src_text.bind("<Return>", self._on_enter_translate)
+        self.src_text.bind("<Shift-Return>", lambda e: None)
+        self.src_text.bind("<Control-Return>", self._on_enter_translate)
+
+        # Card 2: Bản dịch (cho phép sửa trực tiếp)
+        out_card = tk.Frame(body, bg="#ffffff", highlightthickness=1, highlightbackground="#dbeafe")
+        out_card.pack(fill=tk.BOTH, expand=True)
+        tk.Frame(out_card, bg="#2563eb", width=3).pack(side=tk.LEFT, fill=tk.Y)
+        out_inner = tk.Frame(out_card, bg="#ffffff")
+        out_inner.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        out_head = tk.Frame(out_inner, bg="#ffffff", padx=10, pady=6)
+        out_head.pack(fill=tk.X)
+        tk.Label(out_head, text="BẢN DỊCH (chỉnh sửa được trực tiếp)", bg="#ffffff", fg="#2563eb", font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
+        self.copy_btn = tk.Button(
+            out_head, text="📋 Copy bản dịch", bg="#10b981", fg="#ffffff",
+            activebackground="#059669", activeforeground="#ffffff",
+            bd=0, padx=10, pady=3, font=("Segoe UI", 8, "bold"),
+            cursor="hand2", command=self._copy_output,
+        )
+        self.copy_btn.pack(side=tk.RIGHT)
+        ResultPopup._bind_hover(self.copy_btn, "#10b981", "#059669", "#ffffff", "#ffffff")
+        tk.Frame(out_inner, bg="#f1f5f9", height=1).pack(fill=tk.X, padx=10)
+
+        self.out_text = tk.Text(
+            out_inner, height=6, wrap=tk.WORD, font=("Segoe UI", 11),
+            bg="#ffffff", fg="#0f172a", relief=tk.FLAT, bd=0,
+            highlightthickness=0, padx=10, pady=6, spacing1=2, spacing2=3, spacing3=2,
+            selectbackground="#bfdbfe", selectforeground="#0f172a",
+        )
+        self.out_text.pack(fill=tk.BOTH, expand=True)
+        self.out_text.tag_configure("cjk", font=("Microsoft YaHei UI", 12), foreground="#0f172a")
+        self.out_text.tag_configure("pinyin", font=("Segoe UI", 10), foreground="#2563eb")
+
+        self._setup_resize_handles()
+        self.bind("<Escape>", lambda e: self._close_popup())
+        self.lift()
+        self.src_text.focus_force()
+
+    def _setup_resize_handles(self):
+        handles = [
+            ("e", "sb_h_double_arrow", dict(relx=1.0, rely=0.0, relheight=1.0, width=4, anchor="ne")),
+            ("w", "sb_h_double_arrow", dict(relx=0.0, rely=0.0, relheight=1.0, width=4, anchor="nw")),
+            ("s", "sb_v_double_arrow", dict(relx=0.0, rely=1.0, relwidth=1.0, height=4, anchor="sw")),
+            ("se", "size_nw_se", dict(relx=1.0, rely=1.0, width=10, height=10, anchor="se")),
+            ("sw", "size_ne_sw", dict(relx=0.0, rely=1.0, width=10, height=10, anchor="sw")),
+        ]
+        for edges, cursor_name, place_kw in handles:
+            grip = tk.Frame(self, bg="#cbd5e1", cursor=cursor_name, bd=0, highlightthickness=0)
+            grip.place(**place_kw)
+            grip.bind("<ButtonPress-1>", lambda e, ed=edges: self._start_resize(e, ed))
+            grip.bind("<B1-Motion>", self._do_resize)
+
+    def _start_resize(self, event, edges: str):
+        self._resize_edges = edges
+        self._rs_x, self._rs_y = event.x_root, event.y_root
+        self._rs_win_x, self._rs_win_y = self.winfo_x(), self.winfo_y()
+        self._rs_win_w, self._rs_win_h = self.winfo_width(), self.winfo_height()
+
+    def _do_resize(self, event):
+        if not self._resize_edges:
+            return
+        dx, dy = event.x_root - self._rs_x, event.y_root - self._rs_y
+        new_x, new_y, new_w, new_h = self._rs_win_x, self._rs_win_y, self._rs_win_w, self._rs_win_h
+        if "e" in self._resize_edges:
+            new_w = max(self._min_w, self._rs_win_w + dx)
+        if "s" in self._resize_edges:
+            new_h = max(self._min_h, self._rs_win_h + dy)
+        if "w" in self._resize_edges:
+            pw = self._rs_win_w - dx
+            if pw >= self._min_w:
+                new_w, new_x = pw, self._rs_win_x + dx
+            else:
+                new_w, new_x = self._min_w, self._rs_win_x + (self._rs_win_w - self._min_w)
+        self.geometry(f"{new_w}x{new_h}+{new_x}+{new_y}")
+
+    def _start_move(self, event):
+        self._drag_x, self._drag_y = event.x, event.y
+
+    def _do_move(self, event):
+        self.geometry(f"+{self.winfo_x() + (event.x - self._drag_x)}+{self.winfo_y() + (event.y - self._drag_y)}")
+
+    def _toggle_pin(self):
+        self.pinned = not self.pinned
+        self.attributes("-topmost", self.pinned)
+        self.pin_btn.configure(bg="#1d4ed8" if self.pinned else "#0f172a")
+
+    def _swap_langs(self):
+        src = self.src_lang_var.get()
+        tgt = self.tgt_lang_var.get()
+        if src == "Tự nhận diện":
+            self.src_lang_var.set(tgt)
+            self.tgt_lang_var.set("Tiếng Trung" if tgt == "Tiếng Việt" else "Tiếng Việt")
+        else:
+            self.src_lang_var.set(tgt)
+            self.tgt_lang_var.set(src)
+        out_val = self.out_text.get("1.0", tk.END).strip()
+        if out_val and not out_val.startswith(("⏳", "❌", "⏹️")):
+            first_part = out_val.splitlines()[0].strip() if len(out_val.splitlines()) > 1 else out_val
+            self.src_text.delete("1.0", tk.END)
+            self.src_text.insert("1.0", first_part)
+
+    def _quick_target(self, target_lang: str):
+        self.tgt_lang_var.set(target_lang)
+        if self.src_text.get("1.0", tk.END).strip():
+            self._translate_now()
+
+    def _on_enter_translate(self, event=None):
+        self._translate_now()
+        return "break"
+
+    def _clear_input(self):
+        self.src_text.delete("1.0", tk.END)
+        self.out_text.delete("1.0", tk.END)
+        self.src_text.focus_force()
+
+    def _copy_output(self):
+        val = self.out_text.get("1.0", tk.END).strip()
+        if not val:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(val)
+        self.update()
+        old = self.copy_btn.cget("text")
+        self.copy_btn.configure(text="✅ Đã copy!")
+        self.after(1500, lambda: self.copy_btn.winfo_exists() and self.copy_btn.configure(text=old))
+
+    def _cancel_now(self):
+        if self._cancel_event:
+            self._cancel_event.set()
+            self._cancel_event = None
+        self.cancel_btn.pack_forget()
+        self.time_badge.configure(text="Đã huỷ", bg="#334155", fg="#fde68a")
+        self.status_lbl.configure(text="Đã huỷ yêu cầu dịch")
+
+    def _close_popup(self):
+        if self._cancel_event:
+            self._cancel_event.set()
+            self._cancel_event = None
+        self.destroy()
+
+    def _translate_now(self):
+        src_val = self.src_text.get("1.0", tk.END).strip()
+        if not src_val:
+            return
+        if self._cancel_event:
+            self._cancel_event.set()
+        cancel_ev = threading.Event()
+        self._cancel_event = cancel_ev
+
+        src_lang = self.src_lang_var.get()
+        tgt_lang = self.tgt_lang_var.get()
+        self.out_text.delete("1.0", tk.END)
+        self.out_text.insert("1.0", f"⏳ Đang dịch sang {tgt_lang}...")
+        self.time_badge.configure(text="Đang dịch...", bg="#1e293b", fg="#93c5fd")
+        self.status_lbl.configure(text="Đang gọi AI...")
+        self.cancel_btn.pack(side=tk.RIGHT, padx=(0, 6))
+
+        secrets = [
+            str(self.app.cfg.get("gemini_api_key", "") or ""),
+            str(self.app.cfg.get("deepseek_api_key", "") or ""),
+        ]
+
+        def worker():
+            t0 = time.time()
+            try:
+                res = run_ai_text_translate(
+                    src_val, self.app.cfg, target_lang=tgt_lang, source_lang=src_lang, cancel_event=cancel_ev
+                )
+                if cancel_ev.is_set():
+                    return
+                elapsed = time.time() - t0
+                self.app.root.after(0, lambda: self._on_done(res, elapsed, cancel_ev))
+            except Exception as e:
+                if cancel_ev.is_set() or str(e) == "__CANCELLED__":
+                    return
+                err_txt = sanitize_sensitive_text(str(e), secrets)
+                self.app.root.after(0, lambda: self._on_error(err_txt, secrets, cancel_ev))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_done(self, res: Dict[str, Any], elapsed: float, cancel_ev: threading.Event):
+        if cancel_ev.is_set() or not self.winfo_exists():
+            return
+        self._cancel_event = None
+        self.cancel_btn.pack_forget()
+        self.app.record_ai_usage(1)
+
+        tr = res.get("translation", "")
+        py = res.get("pinyin", "")
+        self.out_text.delete("1.0", tk.END)
+        self.out_text.insert("1.0", tr)
+        ResultPopup._apply_cjk_font(self.out_text)
+        if py and re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", tr):
+            self.out_text.insert(tk.END, "\n")
+            self.out_text.insert(tk.END, py, ("pinyin",))
+
+        fb = " (Dự phòng)" if res.get("fallback_used") else ""
+        model_used = res.get("model_used", "")
+        self.time_badge.configure(text=f"{elapsed:.2f}s", bg="#1e293b", fg="#86efac")
+        self.status_lbl.configure(text=f"⚡ {model_used}{fb}  •  {elapsed:.2f}s")
+
+    def _on_error(self, err_txt: str, secrets: List[str], cancel_ev: threading.Event):
+        if cancel_ev.is_set() or not self.winfo_exists():
+            return
+        self._cancel_event = None
+        self.cancel_btn.pack_forget()
+        if re.search(r"\b429\b", err_txt) or "resource_exhausted" in err_txt.lower():
+            self.app.mark_quota_hit()
+        friendly_msg, status_hint = format_ai_error(err_txt, extra_secrets=secrets)
+        self.out_text.delete("1.0", tk.END)
+        self.out_text.insert("1.0", f"❌ {friendly_msg}")
+        self.time_badge.configure(text="Lỗi", bg="#7f1d1d", fg="#fecaca")
+        self.status_lbl.configure(text=status_hint)
 
 
 # ---------------- SETTINGS DIALOG ----------------
@@ -1822,43 +2994,56 @@ class SettingsDialog(tk.Toplevel):
         self.title("⚙️ Cài đặt — SnipTranslate")
         self.resizable(False, False)
         self.configure(bg="#f8f9fa")
-        if app.root.state() != "withdrawn":
+        if app.root.state() == "normal":
             self.transient(app.root)
 
-        pad = tk.Frame(self, bg="#f8f9fa", padx=18, pady=14)
+        pad = tk.Frame(self, bg="#f8f9fa", padx=16, pady=12)
         pad.pack(fill=tk.BOTH, expand=True)
 
         self.hotkey_status = tk.Label(
             pad, text=app.hotkey_status_text, bg="#f8f9fa", fg=app.hotkey_status_fg,
             font=("Segoe UI", 9), anchor="w", justify=tk.LEFT,
         )
-        self.hotkey_status.pack(fill=tk.X, pady=(0, 10))
+        self.hotkey_status.pack(fill=tk.X, pady=(0, 8))
 
-        card = tk.Frame(pad, bg="#ffffff", bd=1, relief=tk.SOLID, padx=14, pady=12)
+        card = tk.Frame(pad, bg="#ffffff", bd=1, relief=tk.SOLID, padx=14, pady=10)
         card.pack(fill=tk.BOTH, expand=True)
 
-        row1 = tk.Frame(card, bg="#ffffff")
-        row1.pack(fill=tk.X, pady=(0, 8))
+        # Hàng 1: Phím tắt chụp (1) + Phím tắt nhập dịch (2)
+        row_hk = tk.Frame(card, bg="#ffffff")
+        row_hk.pack(fill=tk.X, pady=(0, 6))
 
-        left1 = tk.Frame(row1, bg="#ffffff")
-        left1.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        tk.Label(left1, text="Phím tắt toàn cục:", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        hk1_col = tk.Frame(row_hk, bg="#ffffff")
+        hk1_col.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        tk.Label(hk1_col, text="Phím tắt 1 (Chụp màn hình):", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
         self.hotkey_var = tk.StringVar(value=app.cfg.get("hotkey", "Alt + Q"))
         ttk.Combobox(
-            left1, textvariable=self.hotkey_var, values=list(HOTKEY_OPTIONS.keys()), state="readonly"
+            hk1_col, textvariable=self.hotkey_var, values=list(HOTKEY_OPTIONS.keys()), state="readonly"
         ).pack(fill=tk.X, pady=(2, 0))
 
-        right1 = tk.Frame(row1, bg="#ffffff")
-        right1.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        tk.Label(right1, text="Dịch sang ngôn ngữ:", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        hk2_col = tk.Frame(row_hk, bg="#ffffff")
+        hk2_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Label(hk2_col, text="Phím tắt 2 (Nhập & dịch nhanh):", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        self.text_hotkey_var = tk.StringVar(value=app.cfg.get("text_hotkey", "Alt + W"))
+        ttk.Combobox(
+            hk2_col, textvariable=self.text_hotkey_var, values=list(HOTKEY_OPTIONS.keys()), state="readonly"
+        ).pack(fill=tk.X, pady=(2, 0))
+
+        # Hàng 2: Ngôn ngữ đích + Chế độ AI Vision
+        row_lang = tk.Frame(card, bg="#ffffff")
+        row_lang.pack(fill=tk.X, pady=(0, 6))
+
+        lang_col = tk.Frame(row_lang, bg="#ffffff")
+        lang_col.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        tk.Label(lang_col, text="Dịch sang ngôn ngữ mặc định:", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
         self.lang_var = tk.StringVar(value=app.cfg.get("target_lang", "Tiếng Việt"))
         ttk.Combobox(
-            right1, textvariable=self.lang_var,
-            values=["Tiếng Việt", "Tiếng Anh", "Tiếng Trung", "Tiếng Nhật", "Tiếng Hàn"],
-            state="readonly"
+            lang_col, textvariable=self.lang_var, values=LANG_CHOICES, state="readonly"
         ).pack(fill=tk.X, pady=(2, 0))
 
-        tk.Label(card, text="Chế độ AI (Hỗ trợ dự phòng khi hết quota):", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        prov_col = tk.Frame(row_lang, bg="#ffffff")
+        prov_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Label(prov_col, text="Chế độ AI Vision (OCR):", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
         self.provider_map = {
             "🔄 Tự động (Gemini ➜ dự phòng Groq)": "auto",
             "✨ Chỉ dùng Google Gemini": "gemini",
@@ -1869,26 +3054,78 @@ class SettingsDialog(tk.Toplevel):
             value=rev_map.get(app.cfg.get("ai_provider", "auto"), "🔄 Tự động (Gemini ➜ dự phòng Groq)")
         )
         ttk.Combobox(
-            card, textvariable=self.provider_var, values=list(self.provider_map.keys()), state="readonly"
-        ).pack(fill=tk.X, pady=(2, 8))
+            prov_col, textvariable=self.provider_var, values=list(self.provider_map.keys()), state="readonly"
+        ).pack(fill=tk.X, pady=(2, 0))
 
-        tk.Label(card, text="Gemini API Key (Chính — lưu an toàn trong Windows Credential):", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        # Hàng 3: Gemini Key + Groq Key (lưu trong Windows Credential Manager)
+        row_keys = tk.Frame(card, bg="#ffffff")
+        row_keys.pack(fill=tk.X, pady=(0, 6))
+
+        gk_col = tk.Frame(row_keys, bg="#ffffff")
+        gk_col.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        tk.Label(gk_col, text="Gemini API Key (Chính — lưu keyring):", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
         self.gemini_key_var = tk.StringVar(value=app.cfg.get("gemini_api_key", ""))
-        tk.Entry(card, textvariable=self.gemini_key_var, show="*", font=("Segoe UI", 10)).pack(fill=tk.X, pady=(2, 8))
+        tk.Entry(gk_col, textvariable=self.gemini_key_var, show="*", font=("Segoe UI", 9)).pack(fill=tk.X, pady=(2, 0))
 
-        tk.Label(card, text="Groq API Key (Dự phòng miễn phí - tùy chọn):", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        qr_col = tk.Frame(row_keys, bg="#ffffff")
+        qr_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Label(qr_col, text="Groq API Key (Dự phòng Vision):", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
         self.groq_key_var = tk.StringVar(value=app.cfg.get("groq_api_key", ""))
-        tk.Entry(card, textvariable=self.groq_key_var, show="*", font=("Segoe UI", 10)).pack(fill=tk.X, pady=(2, 8))
+        tk.Entry(qr_col, textvariable=self.groq_key_var, show="*", font=("Segoe UI", 9)).pack(fill=tk.X, pady=(2, 0))
 
+        # Nhóm cấu hình DeepSeek (Tùy chọn — Smart Routing Trung ↔ Việt)
+        ds_box = tk.LabelFrame(
+            card,
+            text=" DeepSeek API (Tùy chọn — để trống vẫn chạy Gemini bình thường) ",
+            bg="#f8fafc",
+            fg="#1e3a8a",
+            font=("Segoe UI", 8, "bold"),
+            padx=10,
+            pady=6,
+        )
+        ds_box.pack(fill=tk.X, pady=(2, 6))
+
+        tk.Label(ds_box, text="DeepSeek API Key (lưu an toàn trong keyring):", bg="#f8fafc", font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        self.deepseek_key_var = tk.StringVar(value=app.cfg.get("deepseek_api_key", ""))
+        tk.Entry(ds_box, textvariable=self.deepseek_key_var, show="*", font=("Segoe UI", 9)).pack(fill=tk.X, pady=(1, 5))
+
+        ds_row2 = tk.Frame(ds_box, bg="#f8fafc")
+        ds_row2.pack(fill=tk.X, pady=(0, 4))
+
+        ds_url_col = tk.Frame(ds_row2, bg="#f8fafc")
+        ds_url_col.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        tk.Label(ds_url_col, text="DeepSeek Base URL:", bg="#f8fafc", font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        self.deepseek_url_var = tk.StringVar(value=app.cfg.get("deepseek_base_url", "https://api.deepseek.com"))
+        tk.Entry(ds_url_col, textvariable=self.deepseek_url_var, font=("Segoe UI", 9)).pack(fill=tk.X, pady=(1, 0))
+
+        ds_mod_col = tk.Frame(ds_row2, bg="#f8fafc")
+        ds_mod_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Label(ds_mod_col, text="DeepSeek Model:", bg="#f8fafc", font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        self.deepseek_model_var = tk.StringVar(value=app.cfg.get("deepseek_model", "deepseek-chat"))
+        tk.Entry(ds_mod_col, textvariable=self.deepseek_model_var, font=("Segoe UI", 9)).pack(fill=tk.X, pady=(1, 0))
+
+        self.prefer_ds_var = tk.BooleanVar(value=bool(app.cfg.get("prefer_deepseek_zh_vi", True)))
+        tk.Checkbutton(
+            ds_box,
+            text="Ưu tiên DeepSeek cho cặp dịch Trung ↔ Việt (tự động dự phòng sang Gemini nếu lỗi)",
+            variable=self.prefer_ds_var,
+            bg="#f8fafc",
+            activebackground="#f8fafc",
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        ).pack(anchor="w")
+
+        # Ngữ cảnh & Thuật ngữ riêng
         tk.Label(card, text="Ngữ cảnh dịch (VD: in ấn, bao bì, phần mềm CTP):", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
         self.context_var = tk.StringVar(value=app.cfg.get("context", ""))
-        tk.Entry(card, textvariable=self.context_var, font=("Segoe UI", 10)).pack(fill=tk.X, pady=(2, 8))
+        tk.Entry(card, textvariable=self.context_var, font=("Segoe UI", 9)).pack(fill=tk.X, pady=(2, 6))
 
         tk.Label(card, text="Thuật ngữ riêng (mỗi dòng: từ gốc = nghĩa dịch):", bg="#ffffff", font=("Segoe UI", 9, "bold")).pack(anchor="w")
         self.glossary_txt = tk.Text(card, height=3, font=("Segoe UI", 9), relief=tk.SOLID, bd=1)
-        self.glossary_txt.pack(fill=tk.X, pady=(2, 8))
+        self.glossary_txt.pack(fill=tk.X, pady=(2, 6))
         self.glossary_txt.insert("1.0", app.cfg.get("glossary", ""))
 
+        # Khởi động cùng Windows
         self.startup_var = tk.BooleanVar(value=bool(app.cfg.get("start_with_windows", False)))
         tk.Checkbutton(
             card,
@@ -1898,7 +3135,7 @@ class SettingsDialog(tk.Toplevel):
             activebackground="#ffffff",
             font=("Segoe UI", 9),
             cursor="hand2",
-        ).pack(anchor="w", pady=(0, 10))
+        ).pack(anchor="w", pady=(0, 8))
 
         btn_row = tk.Frame(card, bg="#ffffff")
         btn_row.pack(fill=tk.X)
@@ -1918,12 +3155,12 @@ class SettingsDialog(tk.Toplevel):
 
         self.bind("<Escape>", lambda e: self.destroy())
         self.update_idletasks()
-        w = max(510, self.winfo_reqwidth())
+        w = max(560, self.winfo_reqwidth())
         h = self.winfo_reqheight()
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
         px = max(20, (sw - w) // 2)
-        py = max(20, (sh - h) // 2)
+        py = max(16, (sh - h) // 2)
         self.geometry(f"{w}x{h}+{px}+{py}")
         self.lift()
         self.focus_force()
@@ -1933,11 +3170,25 @@ class SettingsDialog(tk.Toplevel):
             self.hotkey_status.configure(text=text, fg=fg)
 
     def _save(self):
-        self.app.cfg["hotkey"] = self.hotkey_var.get()
+        hk1 = self.hotkey_var.get()
+        hk2 = self.text_hotkey_var.get()
+        if hk1 == hk2:
+            messagebox.showwarning(
+                "SnipTranslate",
+                "Phím tắt 1 (Chụp màn hình) và Phím tắt 2 (Nhập & dịch) không được trùng nhau!",
+                parent=self,
+            )
+            return
+        self.app.cfg["hotkey"] = hk1
+        self.app.cfg["text_hotkey"] = hk2
         self.app.cfg["target_lang"] = self.lang_var.get()
         self.app.cfg["ai_provider"] = self.provider_map.get(self.provider_var.get(), "auto")
         self.app.cfg["gemini_api_key"] = self.gemini_key_var.get().strip()
         self.app.cfg["groq_api_key"] = self.groq_key_var.get().strip()
+        self.app.cfg["deepseek_api_key"] = self.deepseek_key_var.get().strip()
+        self.app.cfg["deepseek_base_url"] = self.deepseek_url_var.get().strip() or "https://api.deepseek.com"
+        self.app.cfg["deepseek_model"] = self.deepseek_model_var.get().strip() or "deepseek-chat"
+        self.app.cfg["prefer_deepseek_zh_vi"] = bool(self.prefer_ds_var.get())
         self.app.cfg["context"] = self.context_var.get().strip()
         self.app.cfg["glossary"] = self.glossary_txt.get("1.0", tk.END).strip()
         want_startup = bool(self.startup_var.get())
@@ -1978,15 +3229,12 @@ def _create_tray_icon_image() -> Image.Image:
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle([4, 4, 60, 60], radius=14, fill="#2563eb")
-    # Khung ngắm chụp màn hình ở giữa
     c = "#ffffff"
     w = 4
-    # 4 góc khung chụp
     draw.line([(16, 25), (16, 16), (25, 16)], fill=c, width=w)
     draw.line([(39, 16), (48, 16), (48, 25)], fill=c, width=w)
     draw.line([(16, 39), (16, 48), (25, 48)], fill=c, width=w)
     draw.line([(39, 48), (48, 48), (48, 39)], fill=c, width=w)
-    # Chấm xanh ngọc ở tâm tượng trưng cho AI dịch nhanh
     draw.ellipse([27, 27, 37, 37], fill="#34d399")
     return img
 
@@ -1995,6 +3243,9 @@ def _create_tray_icon_image() -> Image.Image:
 class SnipTranslateApp:
     def __init__(self):
         self.cfg = load_config()
+        default_lim = _default_quota_for_model(self.cfg.get("gemini_model", "gemini-3.5-flash-lite"))
+        self.daily_usage = load_daily_usage(default_limit=default_lim)
+
         self.root = tk.Tk()
         self.root.title("SnipTranslate — SnipLite + AI Dịch tức thì")
         self.root.resizable(False, False)
@@ -2005,6 +3256,8 @@ class SnipTranslateApp:
         self.tray_icon: Optional[pystray.Icon] = None
         self.active_overlay: Optional[SnipOverlay] = None
         self.last_popup: Optional[ResultPopup] = None
+        self.last_excel_popup: Optional[ExcelTablePopup] = None
+        self.text_popup: Optional[TextTranslatePopup] = None
         self.settings_dialog: Optional[SettingsDialog] = None
         self.hotkey_status_text = ""
         self.hotkey_status_fg = "#1e8e3e"
@@ -2013,14 +3266,20 @@ class SnipTranslateApp:
         self._shutting_down = False
 
         self._build_ui()
-        # Mở app chỉ hiện icon ở khay hệ thống, không hiện cửa sổ chính
-        self.root.withdraw()
+        # Đặt icon cửa sổ + Taskbar sắc nét thay cho icon mặc định của Tk
+        try:
+            self._app_icon_photo = ImageTk.PhotoImage(_create_tray_icon_image())
+            self.root.iconphoto(True, self._app_icon_photo)
+        except Exception:
+            pass
+        # Mở app sẽ thu gọn sẵn ở thanh Taskbar phía dưới (không bật đè màn hình, bấm là mở ngay)
+        self.root.iconify()
         self._register_current_hotkey()
         self._start_tray_icon()
         self._poll_events()
 
-        # Bấm X chỉ ẩn xuống khay hệ thống; chỉ chọn "Thoát" trong khay mới tắt hẳn
-        self.root.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
+        # Bấm X chỉ thu gọn xuống Taskbar; chỉ chọn "Thoát" trong khay hệ thống mới tắt hẳn
+        self.root.protocol("WM_DELETE_WINDOW", self._minimize_to_taskbar)
 
     def _build_ui(self):
         pad = tk.Frame(self.root, bg="#f8f9fa", padx=18, pady=14)
@@ -2032,28 +3291,78 @@ class SnipTranslateApp:
         ).pack(anchor="w")
         tk.Label(
             pad,
-            text="Khoanh vùng ➜ Vẽ chú thích / Làm mờ / Ghim ảnh nổi / Copy ảnh / Đọc & Dịch AI",
+            text="Khoanh vùng ➜ Vẽ / Làm mờ / Excel / Ghim / Copy / Đọc & Dịch AI (Gemini + DeepSeek)",
             bg="#f8f9fa", fg="#5f6368", font=("Segoe UI", 9)
         ).pack(anchor="w", pady=(2, 12))
 
+        action_row = tk.Frame(pad, bg="#f8f9fa")
+        action_row.pack(fill=tk.X, pady=(0, 12))
+
         self.snip_now_btn = tk.Button(
-            pad,
-            text=f"🚀 Chụp màn hình ngay ({self.cfg['hotkey']})",
+            action_row,
+            text=f"🚀 Chụp màn hình ({self.cfg['hotkey']})",
             bg="#1a73e8", fg="#ffffff", activebackground="#1557b0",
             activeforeground="#ffffff", bd=0, pady=10,
-            font=("Segoe UI", 11, "bold"), cursor="hand2",
+            font=("Segoe UI", 10, "bold"), cursor="hand2",
             command=self.trigger_snip
         )
-        self.snip_now_btn.pack(fill=tk.X, pady=(0, 12))
+        self.snip_now_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        self.text_trans_btn = tk.Button(
+            action_row,
+            text=f"⌨️ Nhập & dịch ({self.cfg.get('text_hotkey', 'Alt + W')})",
+            bg="#0f172a", fg="#ffffff", activebackground="#1e293b",
+            activeforeground="#ffffff", bd=0, pady=10,
+            font=("Segoe UI", 10, "bold"), cursor="hand2",
+            command=self.trigger_text_translate
+        )
+        self.text_trans_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
+
+        # ---- THẺ HIỂN THỊ % QUOTA TRONG NGÀY ----
+        quota_card = tk.Frame(pad, bg="#ffffff", bd=1, relief=tk.SOLID, padx=12, pady=10)
+        quota_card.pack(fill=tk.X, pady=(0, 12))
+
+        self.quota_lbl = tk.Label(
+            quota_card, text="", bg="#ffffff", fg="#0f172a",
+            font=("Segoe UI", 9, "bold"), anchor="w",
+        )
+        self.quota_lbl.pack(fill=tk.X, pady=(0, 6))
+
+        self.quota_bar_canvas = tk.Canvas(
+            quota_card, height=12, bg="#e2e8f0", highlightthickness=0, bd=0
+        )
+        self.quota_bar_canvas.pack(fill=tk.X, pady=(0, 8))
+
+        q_ctrl = tk.Frame(quota_card, bg="#ffffff")
+        q_ctrl.pack(fill=tk.X)
+        tk.Label(q_ctrl, text="Giới hạn/ngày:", bg="#ffffff", fg="#475569", font=("Segoe UI", 8)).pack(side=tk.LEFT)
+        self.quota_limit_var = tk.StringVar(value=str(self.daily_usage.get("limit", 1000)))
+        lim_entry = tk.Entry(q_ctrl, textvariable=self.quota_limit_var, width=7, font=("Segoe UI", 9))
+        lim_entry.pack(side=tk.LEFT, padx=(6, 4))
+        lim_entry.bind("<Return>", lambda e: self._apply_quota_limit())
+
+        tk.Button(
+            q_ctrl, text="Lưu", bg="#eff6ff", fg="#2563eb",
+            activebackground="#dbeafe", bd=0, padx=8, pady=2,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+            command=self._apply_quota_limit,
+        ).pack(side=tk.LEFT)
+
+        tk.Button(
+            q_ctrl, text="↺ Reset", bg="#fef2f2", fg="#dc2626",
+            activebackground="#fee2e2", bd=0, padx=9, pady=2,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+            command=self._reset_daily_quota,
+        ).pack(side=tk.RIGHT)
 
         btn_row = tk.Frame(pad, bg="#f8f9fa")
         btn_row.pack(fill=tk.X)
 
         tk.Button(
-            btn_row, text="➖ Ẩn xuống khay hệ thống", bg="#e8eaed", fg="#202124",
+            btn_row, text="➖ Thu nhỏ xuống Taskbar", bg="#e8eaed", fg="#202124",
             activebackground="#dadce0", bd=0, padx=14, pady=8,
             font=("Segoe UI", 9), cursor="hand2",
-            command=self._hide_to_tray
+            command=self._minimize_to_taskbar
         ).pack(side=tk.LEFT)
 
         tk.Button(
@@ -2065,25 +3374,108 @@ class SnipTranslateApp:
         ).pack(side=tk.RIGHT)
 
         self.root.update_idletasks()
-        w = max(510, self.root.winfo_reqwidth())
+        w = max(540, self.root.winfo_reqwidth())
         h = self.root.winfo_reqheight()
         self.root.geometry(f"{w}x{h}")
+        self._refresh_quota_ui()
+
+    def _ensure_today_usage(self):
+        today = _today_str()
+        if self.daily_usage.get("date") != today:
+            self.daily_usage["date"] = today
+            self.daily_usage["count"] = 0
+            self.daily_usage["quota_hit"] = False
+            save_daily_usage(self.daily_usage)
+
+    def record_ai_usage(self, delta: int = 1):
+        self._ensure_today_usage()
+        self.daily_usage["count"] = max(0, int(self.daily_usage.get("count", 0)) + delta)
+        save_daily_usage(self.daily_usage)
+        self._refresh_quota_ui()
+
+    def mark_quota_hit(self):
+        self._ensure_today_usage()
+        self.daily_usage["quota_hit"] = True
+        save_daily_usage(self.daily_usage)
+        self._refresh_quota_ui()
+
+    def _apply_quota_limit(self):
+        try:
+            new_lim = max(1, int(self.quota_limit_var.get().strip()))
+        except ValueError:
+            self.quota_limit_var.set(str(self.daily_usage.get("limit", 1000)))
+            return
+        self._ensure_today_usage()
+        self.daily_usage["limit"] = new_lim
+        save_daily_usage(self.daily_usage)
+        self._refresh_quota_ui()
+
+    def _reset_daily_quota(self):
+        self.daily_usage["date"] = _today_str()
+        self.daily_usage["count"] = 0
+        self.daily_usage["quota_hit"] = False
+        save_daily_usage(self.daily_usage)
+        self._refresh_quota_ui()
+
+    def _refresh_quota_ui(self):
+        self._ensure_today_usage()
+        count = int(self.daily_usage.get("count", 0))
+        limit = max(1, int(self.daily_usage.get("limit", 1000)))
+        quota_hit = bool(self.daily_usage.get("quota_hit", False))
+        pct = min(100, int(round((count / limit) * 100)))
+        remaining = max(0, limit - count)
+
+        lim_fmt = f"{limit:,}".replace(",", ".")
+        cnt_fmt = f"{count:,}".replace(",", ".")
+        rem_fmt = f"{remaining:,}".replace(",", ".")
+        warn_suffix = "  ⚠️ Đã chạm 429!" if quota_hit else ""
+        self.quota_lbl.configure(
+            text=f"📊 Hôm nay: {cnt_fmt} / {lim_fmt} lượt ({pct}%) — còn ~{rem_fmt}{warn_suffix}"
+        )
+
+        if quota_hit or pct >= 90:
+            bar_color = "#dc2626"
+        elif pct >= 75:
+            bar_color = "#f59e0b"
+        else:
+            bar_color = "#16a34a"
+
+        self.quota_bar_canvas.update_idletasks()
+        cw = max(200, self.quota_bar_canvas.winfo_width())
+        fill_w = cw if quota_hit else int(cw * min(1.0, count / limit))
+        self.quota_bar_canvas.delete("all")
+        self.quota_bar_canvas.create_rectangle(0, 0, cw, 12, fill="#e2e8f0", outline="")
+        if fill_w > 0:
+            self.quota_bar_canvas.create_rectangle(0, 0, fill_w, 12, fill=bar_color, outline="")
 
     def _start_tray_icon(self):
         menu = pystray.Menu(
             pystray.MenuItem("Chụp", lambda icon, item: self.event_queue.put("snip"), default=True),
             pystray.MenuItem("Chụp & dịch", lambda icon, item: self.event_queue.put("snip_translate")),
+            pystray.MenuItem("Nhập & dịch nhanh", lambda icon, item: self.event_queue.put("text_translate")),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Bảng điều khiển & Quota", lambda icon, item: self.event_queue.put("show_main")),
             pystray.MenuItem("Cài đặt", lambda icon, item: self.event_queue.put("settings")),
             pystray.MenuItem("Thoát", lambda icon, item: self.event_queue.put("quit")),
         )
+        hk1 = self.cfg.get("hotkey", "Alt + Q")
+        hk2 = self.cfg.get("text_hotkey", "Alt + W")
         self.tray_icon = pystray.Icon(
             "SnipTranslate",
             _create_tray_icon_image(),
-            f"SnipTranslate ({self.cfg.get('hotkey', 'Alt + Q')})",
+            f"SnipTranslate ({hk1} / {hk2})",
             menu,
         )
         threading.Thread(target=self.tray_icon.run, daemon=True).start()
+
+    def _show_main_window(self):
+        self._refresh_quota_ui()
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def _minimize_to_taskbar(self):
+        self.root.iconify()
 
     def _hide_to_tray(self):
         self.root.withdraw()
@@ -2101,21 +3493,34 @@ class SnipTranslateApp:
             self.hotkey_thread.stop()
             self.hotkey_thread = None
 
-        hk_name = self.cfg.get("hotkey", "Alt + Q")
-        mods, vk = HOTKEY_OPTIONS.get(hk_name, HOTKEY_OPTIONS["Alt + Q"])
-        self.hotkey_thread = GlobalHotkeyThread(mods, vk, lambda: self.event_queue.put("snip"))
+        hk1_name = self.cfg.get("hotkey", "Alt + Q")
+        hk2_name = self.cfg.get("text_hotkey", "Alt + W")
+        hk1 = HOTKEY_OPTIONS.get(hk1_name, HOTKEY_OPTIONS["Alt + Q"])
+        hk2 = HOTKEY_OPTIONS.get(hk2_name, HOTKEY_OPTIONS["Alt + W"])
+        self.hotkey_thread = GlobalHotkeyThread(
+            hk1,
+            lambda: self.event_queue.put("snip"),
+            hk2,
+            lambda: self.event_queue.put("text_translate"),
+        )
         self.hotkey_thread.start()
         self.hotkey_thread.ready_event.wait(timeout=1.5)
 
-        self.snip_now_btn.configure(text=f"🚀 Chụp màn hình ngay ({hk_name})")
+        self.snip_now_btn.configure(text=f"🚀 Chụp màn hình ({hk1_name})")
+        self.text_trans_btn.configure(text=f"⌨️ Nhập & dịch ({hk2_name})")
         if self.tray_icon is not None:
-            self.tray_icon.title = f"SnipTranslate ({hk_name})"
+            self.tray_icon.title = f"SnipTranslate ({hk1_name} / {hk2_name})"
 
-        if self.hotkey_thread.registered:
-            self.hotkey_status_text = f"✅ Phím tắt [{hk_name}] đang hoạt động (chạy ẩn ở khay hệ thống vẫn bấm được!)"
+        if self.hotkey_thread.registered and self.hotkey_thread.registered_2:
+            self.hotkey_status_text = f"✅ Phím tắt [{hk1_name}] & [{hk2_name}] đang hoạt động (chạy ẩn vẫn bấm được!)"
             self.hotkey_status_fg = "#1e8e3e"
         else:
-            self.hotkey_status_text = f"⚠️ Phím [{hk_name}] đang bị phần mềm khác chiếm. Hãy đổi phím khác rồi Lưu."
+            missing = []
+            if not self.hotkey_thread.registered:
+                missing.append(hk1_name)
+            if not self.hotkey_thread.registered_2:
+                missing.append(hk2_name)
+            self.hotkey_status_text = f"⚠️ Phím [{', '.join(missing)}] đang bị phần mềm khác chiếm. Hãy đổi phím khác rồi Lưu."
             self.hotkey_status_fg = "#d93025"
 
         if self.settings_dialog and self.settings_dialog.winfo_exists():
@@ -2131,6 +3536,10 @@ class SnipTranslateApp:
                     self.trigger_snip(auto_translate=False)
                 elif ev == "snip_translate":
                     self.trigger_snip(auto_translate=True)
+                elif ev == "text_translate":
+                    self.trigger_text_translate()
+                elif ev == "show_main":
+                    self._show_main_window()
                 elif ev == "settings":
                     self._open_settings()
                 elif ev == "quit":
@@ -2140,11 +3549,21 @@ class SnipTranslateApp:
             pass
         self.root.after(60, self._poll_events)
 
+    def trigger_text_translate(self):
+        if self.text_popup and self.text_popup.winfo_exists():
+            self.text_popup.deiconify()
+            self.text_popup.lift()
+            self.text_popup.src_text.focus_force()
+            return
+        self.text_popup = TextTranslatePopup(self)
+
     def trigger_snip(self, auto_translate: bool = False):
         if self.active_overlay and self.active_overlay.winfo_exists():
             return
         if self.last_popup and self.last_popup.winfo_exists():
             self.last_popup._close_popup()
+        if self.last_excel_popup and self.last_excel_popup.winfo_exists():
+            self.last_excel_popup._close_popup()
         self.root.update_idletasks()
         self.active_overlay = SnipOverlay(
             self.root,
@@ -2175,11 +3594,131 @@ class SnipTranslateApp:
             str(self.cfg.get("ai_provider", "auto")),
             str(self.cfg.get("target_lang", "Tiếng Việt")),
             str(self.cfg.get("gemini_model", "")),
+            str(bool(self.cfg.get("prefer_deepseek_zh_vi", True))),
+            str(bool(self.cfg.get("deepseek_api_key", ""))),
+            str(self.cfg.get("deepseek_model", "")),
             str(self.cfg.get("context", "")),
             str(self.cfg.get("glossary", "")),
         ])
         h.update(meta.encode("utf-8"))
         return h.hexdigest()
+
+    def _retranslate_result_popup(self, popup: ResultPopup, original_text: str, new_target_lang: str):
+        cancel_event = threading.Event()
+        popup.set_cancel_handler(cancel_event.set)
+        secrets = [
+            str(self.cfg.get("gemini_api_key", "") or ""),
+            str(self.cfg.get("deepseek_api_key", "") or ""),
+        ]
+
+        def worker():
+            t0 = time.time()
+            try:
+                res = run_ai_text_translate(
+                    original_text,
+                    self.cfg,
+                    target_lang=new_target_lang,
+                    source_lang="Tự nhận diện",
+                    cancel_event=cancel_event,
+                )
+                if cancel_event.is_set():
+                    return
+                elapsed = time.time() - t0
+                def _apply():
+                    if cancel_event.is_set() or not popup.winfo_exists():
+                        return
+                    self.record_ai_usage(1)
+                    popup.set_result(
+                        original_text,
+                        res["translation"],
+                        res["model_used"],
+                        elapsed,
+                        res["fallback_used"],
+                        from_cache=False,
+                        pinyin=res.get("pinyin", ""),
+                    )
+                self.root.after(0, _apply)
+            except Exception as e:
+                if cancel_event.is_set() or str(e) == "__CANCELLED__":
+                    return
+                err_text = sanitize_sensitive_text(str(e), secrets)
+                def _apply_err():
+                    if cancel_event.is_set() or not popup.winfo_exists():
+                        return
+                    if re.search(r"\b429\b", err_text) or "resource_exhausted" in err_text.lower():
+                        self.mark_quota_hit()
+                    popup.set_error(err_text, extra_secrets=secrets)
+                self.root.after(0, _apply_err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _run_excel_popup(self, img: Image.Image, px: int, py: int):
+        if not self._confirm_ai_privacy_once():
+            return
+
+        jpeg_bytes = _prepare_jpeg_bytes(img)
+        cache_key = self._make_cache_key(jpeg_bytes, "excel")
+        cached = self.ai_cache.get(cache_key)
+        if cached is not None:
+            self.ai_cache.move_to_end(cache_key)
+            popup = ExcelTablePopup(self.root, px, py, on_resnip=self.trigger_snip, on_cancel=None)
+            self.last_excel_popup = popup
+            popup.set_rows(
+                cached.get("rows", []),
+                cached.get("model_used", ""),
+                0.0,
+                cached.get("fallback_used", False),
+                from_cache=True,
+            )
+            return
+
+        cancel_event = threading.Event()
+        popup = ExcelTablePopup(self.root, px, py, on_resnip=self.trigger_snip, on_cancel=cancel_event.set)
+        self.last_excel_popup = popup
+        secrets = [
+            str(self.cfg.get("gemini_api_key", "") or ""),
+            str(self.cfg.get("groq_api_key", "") or ""),
+        ]
+
+        def worker():
+            t0 = time.time()
+            try:
+                res = run_ai_vision(
+                    img, self.cfg, mode="excel", cancel_event=cancel_event, jpeg_bytes=jpeg_bytes
+                )
+                if cancel_event.is_set():
+                    return
+                elapsed = time.time() - t0
+                self.ai_cache[cache_key] = dict(res)
+                self.ai_cache.move_to_end(cache_key)
+                while len(self.ai_cache) > self._cache_max_items:
+                    self.ai_cache.popitem(last=False)
+
+                def _apply():
+                    if cancel_event.is_set() or not popup.winfo_exists():
+                        return
+                    self.record_ai_usage(1)
+                    popup.set_rows(
+                        res.get("rows", []),
+                        res.get("model_used", ""),
+                        elapsed,
+                        res.get("fallback_used", False),
+                        from_cache=False,
+                    )
+                self.root.after(0, _apply)
+            except Exception as e:
+                if cancel_event.is_set() or str(e) == "__CANCELLED__":
+                    return
+                err_text = sanitize_sensitive_text(str(e), secrets)
+                def _apply_err():
+                    if cancel_event.is_set() or not popup.winfo_exists():
+                        return
+                    if re.search(r"\b429\b", err_text) or "resource_exhausted" in err_text.lower():
+                        self.mark_quota_hit()
+                    popup.set_error(err_text, extra_secrets=secrets)
+                self.root.after(0, _apply_err)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _run_ai_popup(self, img: Image.Image, px: int, py: int, mode: str):
         if not self._confirm_ai_privacy_once():
@@ -2187,12 +3726,17 @@ class SnipTranslateApp:
 
         jpeg_bytes = _prepare_jpeg_bytes(img)
         cache_key = self._make_cache_key(jpeg_bytes, mode)
+        init_lang = self.cfg.get("target_lang", "Tiếng Việt")
+        retrans_cb = self._retranslate_result_popup if mode == "translate" else None
 
         # Kiểm tra cache trong bộ nhớ RAM (không gọi lại AI nếu quét cùng 1 ảnh & cấu hình)
         cached = self.ai_cache.get(cache_key)
         if cached is not None:
             self.ai_cache.move_to_end(cache_key)
-            popup = ResultPopup(self.root, px, py, mode=mode, on_resnip=self.trigger_snip, on_cancel=None)
+            popup = ResultPopup(
+                self.root, px, py, mode=mode, on_resnip=self.trigger_snip,
+                on_cancel=None, on_retranslate=retrans_cb, initial_target_lang=init_lang,
+            )
             self.last_popup = popup
             popup.set_result(
                 cached["original"],
@@ -2214,11 +3758,14 @@ class SnipTranslateApp:
             mode=mode,
             on_resnip=self.trigger_snip,
             on_cancel=cancel_event.set,
+            on_retranslate=retrans_cb,
+            initial_target_lang=init_lang,
         )
         self.last_popup = popup
         secrets = [
             str(self.cfg.get("gemini_api_key", "") or ""),
             str(self.cfg.get("groq_api_key", "") or ""),
+            str(self.cfg.get("deepseek_api_key", "") or ""),
         ]
 
         def worker():
@@ -2240,9 +3787,11 @@ class SnipTranslateApp:
                 while len(self.ai_cache) > self._cache_max_items:
                     self.ai_cache.popitem(last=False)
 
-                self.root.after(
-                    0,
-                    lambda: (not cancel_event.is_set()) and popup.set_result(
+                def _apply():
+                    if cancel_event.is_set() or not popup.winfo_exists():
+                        return
+                    self.record_ai_usage(1)
+                    popup.set_result(
                         res["original"],
                         res["translation"],
                         res["model_used"],
@@ -2251,16 +3800,19 @@ class SnipTranslateApp:
                         from_cache=False,
                         pinyin=res.get("pinyin", ""),
                         table=res.get("table"),
-                    ),
-                )
+                    )
+                self.root.after(0, _apply)
             except Exception as e:
                 if cancel_event.is_set() or str(e) == "__CANCELLED__":
                     return
                 err_text = sanitize_sensitive_text(str(e), secrets)
-                self.root.after(
-                    0,
-                    lambda: (not cancel_event.is_set()) and popup.set_error(err_text, extra_secrets=secrets),
-                )
+                def _apply_err():
+                    if cancel_event.is_set() or not popup.winfo_exists():
+                        return
+                    if re.search(r"\b429\b", err_text) or "resource_exhausted" in err_text.lower():
+                        self.mark_quota_hit()
+                    popup.set_error(err_text, extra_secrets=secrets)
+                self.root.after(0, _apply_err)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2276,6 +3828,8 @@ class SnipTranslateApp:
     ):
         if action in ("translate", "ocr"):
             self._run_ai_popup(ai_img, popup_x, popup_y, mode=action)
+        elif action == "excel":
+            self._run_excel_popup(ai_img, popup_x, popup_y)
         elif action == "pin":
             PinnedImageWindow(
                 self.root,

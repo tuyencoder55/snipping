@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 snip_config.json
+daily_usage.json
 .env
 *.env
 backup_*/
