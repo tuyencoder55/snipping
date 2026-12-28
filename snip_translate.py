@@ -2618,11 +2618,12 @@ class TextTranslatePopup(tk.Toplevel):
         self.attributes("-topmost", True)
         self.configure(bg="#cbd5e1")
 
-        pop_w, pop_h = 560, 440
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
+        pop_w = min(860, max(self._min_w, sw - 40))
+        pop_h = min(640, max(self._min_h, sh - 80))
         px = max(20, (sw - pop_w) // 2)
-        py = max(20, (sh - pop_h) // 2 - 40)
+        py = max(20, (sh - pop_h) // 2 - 20)
         self.geometry(f"{pop_w}x{pop_h}+{px}+{py}")
 
         container = tk.Frame(self, bg="#f1f5f9", bd=0)
